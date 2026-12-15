@@ -327,12 +327,15 @@ pub fn convert_links(text: &str) -> String {
 struct WatcherState {
     last_seen: Option<String>,
     last_written: Option<String>,
+    last_sequence: u32,
 }
 
 impl WatcherState {
-    fn prime(&mut self, text: Option<String>) {
-        self.last_seen = text.clone();
-        self.last_written = text;
+    fn prime(&mut self, text: Option<String>, sequence: u32) {
+        // Only the sequence is consumed here: pre-existing content stays
+        // untouched, but deliberately re-copying it later is processed.
+        self.last_seen = text;
+        self.last_sequence = sequence;
     }
 
     /// Returns `Some(converted)` only when the clipboard changed to new text
@@ -343,9 +346,8 @@ impl WatcherState {
             self.last_seen = Some(text.to_owned());
             return None;
         }
-        if self.last_seen.as_deref() == Some(text) {
-            return None;
-        }
+        // No content-equality shortcut here: the caller gates on the
+        // clipboard sequence, so identical re-copies still reach this.
         self.last_seen = Some(text.to_owned());
         if !active {
             return None;
@@ -482,6 +484,14 @@ mod winvis {
         fn FindWindowW(class_name: *const u16, window_name: *const u16) -> *mut c_void;
         fn ShowWindow(hwnd: *mut c_void, cmd_show: i32) -> i32;
         fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+        fn GetClipboardSequenceNumber() -> u32;
+    }
+
+    /// Bumps on every clipboard change by any app, even when the new
+    /// content is identical to the old one. That is what lets a re-copy
+    /// of the same link be processed again.
+    pub fn clipboard_sequence() -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
     }
 
     pub fn find(title: &str) -> Option<isize> {
@@ -499,6 +509,25 @@ mod winvis {
         unsafe { SetForegroundWindow(hwnd as *mut c_void) };
     }
 }
+
+/// Non-Windows fallback: no OS clipboard sequence, so report a fresh
+/// value on every poll and let the content guards dedupe.
+#[cfg(not(windows))]
+mod winvis_stub_seq {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    pub fn next() -> u32 {
+        SEQ.fetch_add(1, Ordering::SeqCst)
+    }
+}
+
+#[cfg(not(windows))]
+fn clipboard_sequence() -> u32 {
+    winvis_stub_seq::next()
+}
+
+#[cfg(windows)]
+use winvis::clipboard_sequence;
 
 /// Hides our window completely (no taskbar button); the app keeps running
 /// in the tray. Falls back to minimizing where hiding is unavailable.
@@ -560,7 +589,7 @@ impl LinkFixer {
             // The tray icon lives in this task for the app's whole lifetime.
             let tray = build_tray(autostart_on);
             let mut state = WatcherState::default();
-            state.prime(read_clipboard()); // never touch what was already there
+            state.prime(read_clipboard(), clipboard_sequence()); // never touch what was already there
             let mut synced_pause: Option<bool> = None;
             let mut synced_auto: Option<bool> = None;
             loop {
@@ -614,9 +643,13 @@ impl LinkFixer {
                         FORCE_QUIT.store(true, Ordering::SeqCst);
                         cx.quit();
                     }
-                    if let Some(text) = read_clipboard() {
-                        if let Some(converted) = state.on_clipboard(&text, view.active) {
-                            write_clipboard(&converted.text);
+                    let seq = clipboard_sequence();
+                    if seq != state.last_sequence {
+                        state.last_sequence = seq;
+                        if let Some(text) = read_clipboard() {
+                            if let Some(converted) = state.on_clipboard(&text, view.active) {
+                                write_clipboard(&converted.text);
+                                state.last_sequence = clipboard_sequence();
                             view.count_x += converted.x;
                             view.count_instagram += converted.instagram;
                             view.count_youtube += converted.youtube;
@@ -625,8 +658,9 @@ impl LinkFixer {
                             view.count_facebook += converted.facebook;
                             view.last_network = converted.last_network;
                             view.last_converted = Some(converted.text);
-                            view.last_original = Some(text);
-                            cx.notify();
+                                view.last_original = Some(text);
+                                cx.notify();
+                            }
                         }
                     }
                     (view.active, view.autostart_on)
@@ -1082,7 +1116,7 @@ mod tests {
     #[test]
     fn watcher_converts_once_and_ignores_its_own_write() {
         let mut w = WatcherState::default();
-        w.prime(Some("previo".into()));
+        w.prime(Some("previo".into()), 0);
         assert_eq!(w.on_clipboard("previo", true), None);
         let out = w.on_clipboard("https://x.com/u/status/1", true).unwrap();
         assert_eq!(out.text, "https://vxtwitter.com/u/status/1");
@@ -1094,12 +1128,12 @@ mod tests {
     }
 
     #[test]
-    fn watcher_paused_does_not_convert_later() {
+    fn watcher_paused_skips_until_recopied() {
+        // The loop consumes clipboard sequences while paused, so stale
+        // content is never converted on resume; an explicit re-copy is.
         let mut w = WatcherState::default();
         assert_eq!(w.on_clipboard("https://x.com/u/status/9", false), None);
-        // resumed, but that content was already seen while paused
-        assert_eq!(w.on_clipboard("https://x.com/u/status/9", true), None);
-        assert!(w.on_clipboard("https://x.com/u/status/10", true).is_some());
+        assert!(w.on_clipboard("https://x.com/u/status/9", true).is_some());
     }
 
     #[test]
@@ -1188,6 +1222,10 @@ mod tests {
         assert_eq!(
             convert_links("https://vm.tiktok.com/AbC123xY/"),
             "https://vm.tiktokfix.com/AbC123xY/"
+        );
+        assert_eq!(
+            convert_links("https://vt.tiktok.com/ZSGPyTjHB/"),
+            "https://vt.tiktokfix.com/ZSGPyTjHB/"
         );
         assert_eq!(
             convert_links("https://www.facebook.com/reel/2507028169813716"),

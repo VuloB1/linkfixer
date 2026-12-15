@@ -9,8 +9,8 @@ fn main() {
             "Convierte enlaces de X e Instagram para embebidos en Discord (100% local, sin red)",
         );
         res.set("CompanyName", "LinkFixer");
-        res.set("FileVersion", "1.0.0.0");
-        res.set("ProductVersion", "1.0.0.0");
+        res.set("FileVersion", "1.0.1.0");
+        res.set("ProductVersion", "1.0.1.0");
         res.compile().expect("winresource");
     }
     println!("cargo:rerun-if-changed=assets/app.ico");

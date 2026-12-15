@@ -24,19 +24,10 @@ def thick_line(points, color, width=28):
     for x, y in [pts[0], pts[-1]]:
         d.ellipse([x-r, y-r, x+r, y+r], fill=color)
 
-thick_line([(46, 70), (94, 186), (142, 70)], WHITE)          # V
-thick_line([(184, 70), (184, 186)], GREEN)                   # K stem
-thick_line([(212, 70), (184, 122)], GREEN)                   # K upper arm
-thick_line([(190, 128), (218, 186)], GREEN)                  # K lower leg
-
-link = Image.new("RGBA", (W, W), (0, 0, 0, 0))
-ld = ImageDraw.Draw(link)
-for color, width in [(TILE, 21), (WHITE, 12)]:
-    for x0 in (78, 120):
-        ld.rounded_rectangle([x0*S, 112*S, (x0+58)*S, 144*S], radius=16*S,
-                             outline=color, width=width*S)
-link = link.rotate(45, resample=Image.BICUBIC, center=(128*S, 128*S))
-img.alpha_composite(link)
+thick_line([(40, 70), (90, 186), (136, 70)], WHITE)          # V
+thick_line([(188, 70), (188, 186)], GREEN)                   # K stem
+thick_line([(216, 70), (188, 122)], GREEN)                   # K upper arm
+thick_line([(194, 128), (222, 186)], GREEN)                  # K lower leg
 
 base = img.resize((256, 256), Image.LANCZOS)
 base.save("assets/icon-256.png")
