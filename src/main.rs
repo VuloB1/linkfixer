@@ -1,0 +1,1225 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+//! LinkFixer: convierte en el portapapeles x.com/twitter.com -> vxtwitter.com
+//! e instagram.com -> kkinstagram.com, y los videos de youtube.com/youtu.be al
+//! archivo directo en iv.igerman.cc, para que Discord y Telegram
+//! reproduzcan el video en el chat. Local y visible: sin red, sin hooks ni inyeccion. Solo lee y
+//! escribe el texto del portapapeles cuando el usuario copia algo. Vive en
+//! la bandeja del sistema; cerrar la ventana la oculta en la bandeja, y el unico
+//! arranque automatico posible es el interruptor "Iniciar con Windows"
+//! (HKCU\...\Run, quitado al apagarlo), que abre la app oculta en la bandeja.
+
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use gpui::{
+    AnyWindowHandle, App, AssetSource, Bounds, Context, FontWeight, InteractiveElement,
+    IntoElement,
+    ParentElement, QuitMode, Render, SharedString, Styled, Task, TaskExt, TitlebarOptions,
+    Window, WindowBounds, WindowOptions, div, img, prelude::*, px, rgb, size,
+};
+use gpui_platform::application;
+
+/// Set only by the explicit Exit actions (button / tray menu), so those
+/// really close the window while the window's X just minimizes to the tray.
+static FORCE_QUIT: AtomicBool = AtomicBool::new(false);
+
+
+struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        Ok(match path {
+            "icon.png" => Some(Cow::Borrowed(include_bytes!("../assets/icon-256.png"))),
+            _ => None,
+        })
+    }
+
+    fn list(&self, _path: &str) -> gpui::Result<Vec<SharedString>> {
+        Ok(vec!["icon.png".into()])
+    }
+}
+
+
+/// Which network a converted link belongs to (for the session statistics).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Network {
+    X,
+    Instagram,
+    YouTube,
+    Bluesky,
+    TikTok,
+    Facebook,
+}
+
+impl Network {
+    fn label(self) -> &'static str {
+        match self {
+            Network::X => "X/Twitter",
+            Network::Instagram => "Instagram",
+            Network::YouTube => "YouTube",
+            Network::Bluesky => "Bluesky",
+            Network::TikTok => "TikTok",
+            Network::Facebook => "Facebook",
+        }
+    }
+}
+
+/// Outcome of converting one clipboard text: the new text plus how many
+/// links of each network were converted (usually a single link in total).
+#[derive(Debug, PartialEq)]
+struct Converted {
+    text: String,
+    x: u64,
+    instagram: u64,
+    youtube: u64,
+    bluesky: u64,
+    tiktok: u64,
+    facebook: u64,
+    last_network: Option<Network>,
+}
+
+/// Hosts recognized (longest first so `www.`/`mobile.` win over the bare host)
+/// mapped to the embed-friendly host. Only the host span is replaced; scheme,
+/// path, query and fragment pass through untouched. A host only counts when
+/// the path right after it is a post: `/status/` on X, `/reel/` or `/p/` on
+/// Instagram, a Bluesky post, a TikTok video/photo, or a Facebook
+/// reel/watch/video. Profiles and every other page stay exactly as copied.
+const REPLACEMENTS: [(&str, &str, Network); 16] = [
+    ("www.instagram.com", "kkinstagram.com", Network::Instagram),
+    ("mobile.twitter.com", "vxtwitter.com", Network::X),
+    ("www.twitter.com", "vxtwitter.com", Network::X),
+    ("www.x.com", "vxtwitter.com", Network::X),
+    ("www.tiktok.com", "www.tiktokfix.com", Network::TikTok),
+    ("vm.tiktok.com", "vm.tiktokfix.com", Network::TikTok),
+    ("vt.tiktok.com", "vt.tiktokfix.com", Network::TikTok),
+    ("www.facebook.com", "embeds.now/facebook.com", Network::Facebook),
+    ("instagram.com", "kkinstagram.com", Network::Instagram),
+    ("m.tiktok.com", "m.tiktokfix.com", Network::TikTok),
+    ("m.facebook.com", "embeds.now/facebook.com", Network::Facebook),
+    ("twitter.com", "vxtwitter.com", Network::X),
+    ("tiktok.com", "tiktokfix.com", Network::TikTok),
+    ("facebook.com", "embeds.now/facebook.com", Network::Facebook),
+    ("bsky.app", "fxbsky.app", Network::Bluesky),
+    ("x.com", "vxtwitter.com", Network::X),
+];
+
+/// YouTube hosts whose video links become direct file links instead of a
+/// host swap (see the YouTube branch in `convert_inner`).
+const YT_HOSTS: [&str; 5] = [
+    "music.youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "youtube.com",
+    "youtu.be",
+];
+
+fn prev_ok(c: Option<char>) -> bool {
+    c.is_none_or(|c| {
+        c.is_whitespace()
+            || matches!(c, '/' | ':' | '@' | '"' | '\'' | '(' | '<' | '[' | '{' | '=' | '>' | ',' | ';')
+    })
+}
+
+fn next_ok(c: Option<char>) -> bool {
+    c.is_none_or(|c| {
+        c.is_whitespace()
+            || matches!(c, '/' | '?' | '#' | ':' | '"' | '\'' | '<' | '>' | ')' | ']' | '}' | ',' | ';')
+    })
+}
+
+/// The path right after a matched host decides: only posts convert. The path
+/// ends at the query/fragment or at a text boundary, so a `/status/` hiding
+/// in a query string does not count.
+fn segment_id(s: &str) -> Option<&str> {
+    let end = s
+        .find(|c: char| {
+            c.is_whitespace()
+                || matches!(c, '/' | '?' | '#' | '"' | '\'' | '<' | '>' | ')' | ']' | '}' | ',' | ';')
+        })
+        .unwrap_or(s.len());
+    let id = &s[..end];
+    (!id.is_empty()
+        && id.chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-'))
+    .then_some(id)
+}
+
+/// Extracts the video id from whatever follows a YouTube host: a Shorts id,
+/// a `watch?v=` id, or the single-segment id of a `youtu.be` link. The
+/// returned id keeps its original case (ids are case-sensitive).
+fn youtube_id<'a>(rest_lower: &str, rest: &'a str, host: &str) -> Option<&'a str> {
+    if host == "youtu.be" {
+        return rest.strip_prefix('/').and_then(segment_id);
+    }
+    if rest_lower.starts_with("/shorts/") {
+        return segment_id(&rest["/shorts/".len()..]);
+    }
+    if rest_lower.starts_with("/watch?") {
+        let query = &rest["/watch?".len()..];
+        let end = query
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}' | ',' | ';')
+            })
+            .unwrap_or(query.len());
+        return query[..end].split('&').find_map(|part| {
+            (part.len() > 2 && part[..2].eq_ignore_ascii_case("v=")).then_some(&part[2..])
+        });
+    }
+    None
+}
+
+fn path_is_post(rest: &str, network: Network, host: &str) -> bool {
+    if network == Network::TikTok && (host.starts_with("vm.") || host.starts_with("vt.")) {
+        // Short links: a single code segment and nothing else.
+        return rest.starts_with('/') && {
+            let body = rest[1..].strip_suffix('/').unwrap_or(&rest[1..]);
+            !body.is_empty()
+                && !body.contains('/')
+                && body
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-')
+        };
+    }
+    if !rest.starts_with('/') {
+        return false;
+    }
+    let end = rest
+        .find(|c: char| {
+            c.is_whitespace()
+                || matches!(c, '?' | '#' | '"' | '\'' | '<' | '>' | ')' | ']' | '}' | ',' | ';')
+        })
+        .unwrap_or(rest.len());
+    let path = &rest[..end];
+    let seg_after = |needle: &str| -> bool {
+        path.find(needle).is_some_and(|idx| {
+            path[idx + needle.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-')
+        })
+    };
+    match network {
+        Network::X => path.contains("/status/"),
+        Network::Instagram => path.contains("/reel/") || path.contains("/p/"),
+        Network::YouTube => false,
+        Network::Bluesky => {
+            path.starts_with("/profile/") && path.contains("/post/") && seg_after("/post/")
+        }
+        Network::TikTok => path.starts_with("/@") && (seg_after("/video/") || seg_after("/photo/")),
+        Network::Facebook => {
+            if seg_after("/reel/") || seg_after("/videos/") || seg_after("/share/") {
+                return true;
+            }
+            if !rest.starts_with("/watch") {
+                return false;
+            }
+            let query = rest.find('?').map_or("", |i| &rest[i + 1..]);
+            let qend = query
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}' | ',' | ';' | '#')
+                })
+                .unwrap_or(query.len());
+            query[..qend]
+                .split('&')
+                .any(|p| p.len() > 2 && p.get(..2).is_some_and(|pre| pre.eq_ignore_ascii_case("v=")))
+        }
+    }
+}
+fn convert_inner(text: &str) -> Converted {
+    let lower = text.to_ascii_lowercase();
+    let mut out = Converted {
+        text: String::with_capacity(text.len()),
+        x: 0,
+        instagram: 0,
+        youtube: 0,
+        bluesky: 0,
+        tiktok: 0,
+        facebook: 0,
+        last_network: None,
+    };
+    let mut copied = 0;
+    let mut i = 0;
+    while i < lower.len() {
+        // YouTube rewrites the whole link to a direct file URL, so it is
+        // handled before the host-swap replacements below. The file host
+        // is Koutube's Invidious backend: posting the direct mp4 makes
+        // Discord/Telegram play it without the fixer page in between.
+        let mut yt_id: Option<&str> = None;
+        for &host in &YT_HOSTS {
+            if !lower[i..].starts_with(host) {
+                continue;
+            }
+            let end = i + host.len();
+            if prev_ok(text[..i].chars().next_back())
+                && next_ok(text[end..].chars().next())
+            {
+                if let Some(id) = youtube_id(&lower[end..], &text[end..], host) {
+                    yt_id = Some(id);
+                    break;
+                }
+            }
+        }
+        if let Some(id) = yt_id {
+            let url_end = i
+                + text[i..]
+                    .find(|c: char| {
+                        c.is_whitespace()
+                            || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}' | ',' | ';')
+                    })
+                    .unwrap_or(text.len() - i);
+            out.text.push_str(&text[copied..i]);
+            out.text.push_str("iv.igerman.cc/latest_version?id=");
+            out.text.push_str(id);
+            out.text.push_str("&itag=18&local=true");
+            out.youtube += 1;
+            out.last_network = Some(Network::YouTube);
+            i = url_end;
+            copied = i;
+            continue;
+        }
+        let matched = REPLACEMENTS.iter().find(|&&(from, _, network)| {
+            lower[i..].starts_with(from) && {
+                let end = i + from.len();
+                prev_ok(text[..i].chars().next_back())
+                    && next_ok(text[end..].chars().next())
+                    && path_is_post(&lower[end..], network, from)
+            }
+        });
+        match matched {
+            Some(&(from, to, network)) => {
+                out.text.push_str(&text[copied..i]);
+                out.text.push_str(to);
+                match network {
+                    Network::X => out.x += 1,
+                    Network::Instagram => out.instagram += 1,
+                    Network::YouTube => out.youtube += 1,
+                    Network::Bluesky => out.bluesky += 1,
+                    Network::TikTok => out.tiktok += 1,
+                    Network::Facebook => out.facebook += 1,
+                }
+                out.last_network = Some(network);
+                i += from.len();
+                copied = i;
+            }
+            None => i += text[i..].chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    out.text.push_str(&text[copied..]);
+    out
+}
+
+/// Replaces every recognized post link in `text`. Look-alikes
+/// (`x.com.evil.com`, `notx.com`, already-fixed hosts) and non-post pages
+/// (profiles, home) are left exactly as they were.
+pub fn convert_links(text: &str) -> String {
+    convert_inner(text).text
+}
+
+/// Loop guard: our own write must not be re-processed, and the clipboard
+/// content that already existed at startup is left untouched.
+#[derive(Default)]
+struct WatcherState {
+    last_seen: Option<String>,
+    last_written: Option<String>,
+}
+
+impl WatcherState {
+    fn prime(&mut self, text: Option<String>) {
+        self.last_seen = text.clone();
+        self.last_written = text;
+    }
+
+    /// Returns `Some(converted)` only when the clipboard changed to new text
+    /// that converts. While paused it still tracks what was seen, so resuming
+    /// never converts content copied during the pause.
+    fn on_clipboard(&mut self, text: &str, active: bool) -> Option<Converted> {
+        if self.last_written.as_deref() == Some(text) {
+            self.last_seen = Some(text.to_owned());
+            return None;
+        }
+        if self.last_seen.as_deref() == Some(text) {
+            return None;
+        }
+        self.last_seen = Some(text.to_owned());
+        if !active {
+            return None;
+        }
+        let converted = convert_inner(text);
+        if converted.text == text {
+            return None;
+        }
+        self.last_written = Some(converted.text.clone());
+        self.last_seen = Some(converted.text.clone());
+        Some(converted)
+    }
+}
+
+fn read_clipboard() -> Option<String> {
+    arboard::Clipboard::new().ok()?.get_text().ok()
+}
+
+fn write_clipboard(text: &str) {
+    // shortcut: set_text replaces the whole clipboard as plain text; fine for
+    // copied links, and the pause button covers text you do not want touched.
+    let _ = arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text.to_owned()));
+}
+
+
+/// The one and only persistence: HKCU\...\Run\LinkFixer, set only when the
+/// user flips the "Iniciar con Windows" switch on. No admin rights needed.
+#[cfg(windows)]
+mod autostart {
+    use std::io;
+    use winreg::{RegKey, enums::*};
+
+    const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const NAME: &str = "LinkFixer";
+
+    pub fn enabled() -> bool {
+        RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(RUN_KEY)
+            .and_then(|key| key.get_value::<String, _>(NAME))
+            .is_ok_and(|value| value.contains("--background"))
+    }
+
+    pub fn set(on: bool) -> io::Result<()> {
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        if on {
+            let exe = std::env::current_exe()?;
+            let key = hkcu.open_subkey_with_flags(RUN_KEY, KEY_WRITE)?;
+            key.set_value(NAME, &format!("\"{}\" --background", exe.display()))
+        } else {
+            let key = hkcu.open_subkey_with_flags(RUN_KEY, KEY_WRITE)?;
+            match key.delete_value(NAME) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod autostart {
+    use std::io;
+    pub fn enabled() -> bool {
+        false
+    }
+    pub fn set(_on: bool) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "solo Windows"))
+    }
+}
+
+
+struct TrayHandles {
+    _icon: tray_icon::TrayIcon, // kept alive for the app's lifetime; never read directly
+    pause_item: tray_icon::menu::CheckMenuItem,
+    auto_item: tray_icon::menu::CheckMenuItem,
+    open_id: tray_icon::menu::MenuId,
+    pause_id: tray_icon::menu::MenuId,
+    auto_id: tray_icon::menu::MenuId,
+    quit_id: tray_icon::menu::MenuId,
+}
+
+fn build_tray(autostart_on: bool) -> Option<TrayHandles> {
+    use tray_icon::menu::{
+        CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem,
+    };
+
+    let image = image::load_from_memory(include_bytes!("../assets/icon-256.png")).ok()?;
+    let rgba = image.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let icon = tray_icon::Icon::from_rgba(rgba.into_raw(), width, height).ok()?;
+
+    let open = MenuItem::with_id("open", "Abrir LinkFixer", true, None);
+    let pause = CheckMenuItem::with_id("pause", "Pausado", false, true, None);
+    let auto = CheckMenuItem::with_id("auto", "Iniciar con Windows", autostart_on, true, None);
+    let quit = MenuItem::with_id("quit", "Salir", true, None);
+
+    let menu = Menu::new();
+    let _ = menu.append(&open);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&pause);
+    let _ = menu.append(&auto);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&quit);
+
+    let icon = tray_icon::TrayIconBuilder::new()
+        .with_id("linkfixer")
+        .with_tooltip("LinkFixer — enlaces para Discord")
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .with_icon(icon)
+        .build()
+        .ok()?;
+
+    Some(TrayHandles {
+        _icon: icon,
+        pause_item: pause,
+        auto_item: auto,
+        open_id: MenuId::from("open"),
+        pause_id: MenuId::from("pause"),
+        auto_id: MenuId::from("auto"),
+        quit_id: MenuId::from("quit"),
+    })
+}
+
+
+/// GPUI 0.3 has no hide/show for a single window, so closing to the tray
+/// hides our own window with Win32 directly. Lookup by title each time:
+/// closing/restoring are rare events, and no handle has to be cached.
+#[cfg(windows)]
+mod winvis {
+    use std::ffi::c_void;
+
+    extern "system" {
+        fn FindWindowW(class_name: *const u16, window_name: *const u16) -> *mut c_void;
+        fn ShowWindow(hwnd: *mut c_void, cmd_show: i32) -> i32;
+        fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    }
+
+    pub fn find(title: &str) -> Option<isize> {
+        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let hwnd = unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) };
+        (!hwnd.is_null()).then_some(hwnd as isize)
+    }
+
+    pub fn hide(hwnd: isize) {
+        unsafe { ShowWindow(hwnd as *mut c_void, 0) }; // SW_HIDE
+    }
+
+    pub fn show(hwnd: isize) {
+        unsafe { ShowWindow(hwnd as *mut c_void, 5) }; // SW_SHOW
+        unsafe { SetForegroundWindow(hwnd as *mut c_void) };
+    }
+}
+
+/// Hides our window completely (no taskbar button); the app keeps running
+/// in the tray. Falls back to minimizing where hiding is unavailable.
+fn hide_to_tray(window: &mut Window) {
+    #[cfg(windows)]
+    if let Some(hwnd) = winvis::find("LinkFixer") {
+        winvis::hide(hwnd);
+        return;
+    }
+    window.minimize_window();
+}
+// Direction: "instrument" — dark neutral surfaces, one green accent kept for
+// state/action only, hairline borders, 4px spacing steps, mono for links.
+const BG: u32 = 0x101216;
+const SURFACE: u32 = 0x171a20;
+const SURFACE_HOVER: u32 = 0x1e222b;
+const BORDER: u32 = 0x2a2f3a;
+const INK: u32 = 0xeceff4;
+const MUTED: u32 = 0x9aa3b2;
+const FAINT: u32 = 0x6b7484;
+const ACCENT: u32 = 0x3ed598;
+const ACCENT_DARK_TEXT: u32 = 0x0b120e;
+const AMBER: u32 = 0xf2c14e;
+
+struct LinkFixer {
+    active: bool,
+    autostart_on: bool,
+    auto_error: Option<String>,
+    count_x: u64,
+    count_instagram: u64,
+    count_youtube: u64,
+    count_bluesky: u64,
+    count_tiktok: u64,
+    count_facebook: u64,
+    last_network: Option<Network>,
+    last_original: Option<String>,
+    last_converted: Option<String>,
+    window_handle: Option<AnyWindowHandle>,
+    close_guard_registered: bool,
+    _watcher: Task<()>, 
+}
+
+fn trunc(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_owned()
+    } else {
+        format!("{}…", s.chars().take(max).collect::<String>())
+    }
+}
+
+fn divider() -> gpui::Div {
+    div().w_full().h_px().bg(rgb(BORDER))
+}
+
+impl LinkFixer {
+    fn new(cx: &mut Context<Self>) -> Self {
+        let autostart_on = autostart::enabled();
+        let watcher = cx.spawn(async move |this, cx| {
+            // The tray icon lives in this task for the app's whole lifetime.
+            let tray = build_tray(autostart_on);
+            let mut state = WatcherState::default();
+            state.prime(read_clipboard()); // never touch what was already there
+            let mut synced_pause: Option<bool> = None;
+            let mut synced_auto: Option<bool> = None;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+
+                let mut restore = false;
+                let mut toggle_pause = false;
+                let mut toggle_auto = false;
+                let mut quit = false;
+
+                while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
+                    match event {
+                        tray_icon::TrayIconEvent::Click {
+                            button: tray_icon::MouseButton::Left,
+                            ..
+                        }
+                        | tray_icon::TrayIconEvent::DoubleClick {
+                            button: tray_icon::MouseButton::Left,
+                            ..
+                        } => restore = true,
+                        _ => {}
+                    }
+                }
+                while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
+                    if let Some(tray) = &tray {
+                        if event.id == tray.open_id {
+                            restore = true;
+                        } else if event.id == tray.pause_id {
+                            toggle_pause = true;
+                        } else if event.id == tray.auto_id {
+                            toggle_auto = true;
+                        } else if event.id == tray.quit_id {
+                            quit = true;
+                        }
+                    }
+                }
+
+                let updated = this.update(cx, |view, cx| {
+                    if toggle_pause {
+                        view.active = !view.active;
+                    }
+                    if toggle_auto {
+                        view.toggle_autostart();
+                    }
+                    if restore {
+                        view.restore_window(cx);
+                    }
+                    if quit {
+                        FORCE_QUIT.store(true, Ordering::SeqCst);
+                        cx.quit();
+                    }
+                    if let Some(text) = read_clipboard() {
+                        if let Some(converted) = state.on_clipboard(&text, view.active) {
+                            write_clipboard(&converted.text);
+                            view.count_x += converted.x;
+                            view.count_instagram += converted.instagram;
+                            view.count_youtube += converted.youtube;
+                            view.count_bluesky += converted.bluesky;
+                            view.count_tiktok += converted.tiktok;
+                            view.count_facebook += converted.facebook;
+                            view.last_network = converted.last_network;
+                            view.last_converted = Some(converted.text);
+                            view.last_original = Some(text);
+                            cx.notify();
+                        }
+                    }
+                    (view.active, view.autostart_on)
+                });
+
+                match updated {
+                    Ok((active, auto)) => {
+                        if let Some(tray) = &tray {
+                            if synced_pause != Some(active) {
+                                tray.pause_item.set_checked(!active);
+                                synced_pause = Some(active);
+                            }
+                            if synced_auto != Some(auto) {
+                                tray.auto_item.set_checked(auto);
+                                synced_auto = Some(auto);
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            active: true,
+            autostart_on,
+            auto_error: None,
+            count_x: 0,
+            count_instagram: 0,
+            count_youtube: 0,
+            count_bluesky: 0,
+            count_tiktok: 0,
+            count_facebook: 0,
+            last_network: None,
+            last_original: None,
+            last_converted: None,
+            window_handle: None,
+            close_guard_registered: false,
+            _watcher: watcher,
+        }
+    }
+    fn restore_window(&self, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        if let Some(hwnd) = winvis::find("LinkFixer") {
+            winvis::show(hwnd);
+            return;
+        }
+        if let Some(handle) = &self.window_handle {
+            let _ = handle.update(cx, |_view, window, _cx| {
+                window.activate_window();
+            });
+        }
+    }
+
+    fn toggle_autostart(&mut self) {
+        match autostart::set(!self.autostart_on) {
+            Ok(()) => {
+                self.autostart_on = !self.autostart_on;
+                self.auto_error = None;
+            }
+            Err(_) => {
+                self.auto_error =
+                    Some("No se pudo guardar el ajuste. Revisa los permisos e inténtalo otra vez.".into());
+            }
+        }
+    }
+}
+
+impl Render for LinkFixer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.close_guard_registered {
+            // Registered again here (besides at creation): during creation
+            // the window handle may not be valid yet for the async update.
+            self.close_guard_registered = true;
+            window.on_window_should_close(cx, |window, _cx| {
+                if FORCE_QUIT.load(Ordering::SeqCst) {
+                    true
+                } else {
+                    hide_to_tray(window);
+                    false
+                }
+            });
+        }
+        let (status_text, status_color, toggle_label) = if self.active {
+            ("Vigilando el portapapeles", ACCENT, "Pausar vigilancia")
+        } else {
+            ("En pausa", AMBER, "Reanudar vigilancia")
+        };
+        let stats = format!(
+            "X {} · IG {} · YT {} · BS {} · TT {} · FB {}",
+            self.count_x,
+            self.count_instagram,
+            self.count_youtube,
+            self.count_bluesky,
+            self.count_tiktok,
+            self.count_facebook
+        );
+        let last_heading = match self.last_network {
+            Some(network) => format!("Última conversión · {}", network.label()),
+            None => "Última conversión".to_owned(),
+        };
+        let last = match (&self.last_original, &self.last_converted) {
+            (Some(original), Some(converted)) => div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_sm().text_color(rgb(MUTED)).child(trunc(original, 72)))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_family("Consolas")
+                        .text_color(rgb(ACCENT))
+                        .child(trunc(converted, 72)),
+                ),
+            _ => div().text_sm().text_color(rgb(MUTED)).child(
+                "Todavía no hay ninguna. Copia un enlace de X o de Instagram y aparecerá aquí ya convertido.",
+            ),
+        };
+        let auto_error = self
+            .auto_error
+            .as_ref()
+            .map(|e| div().text_xs().text_color(rgb(AMBER)).child(e.clone()));
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .bg(rgb(BG))
+            .text_color(rgb(INK))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(img("icon.png").w_10().h_10().flex_none())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0()
+                            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("LinkFixer"))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .child("Enlaces de X e Instagram con embebido en Discord."),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .rounded_xl()
+                    .bg(rgb(SURFACE))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w_2()
+                                    .h_2()
+                                    .rounded_full()
+                                    .bg(rgb(status_color))
+                                    .flex_none(),
+                            )
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(status_text)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .w_full()
+                            .child(div().text_sm().text_color(rgb(MUTED)).child("Esta sesión"))
+                            .child(div().text_xs().font_family("Consolas").child(stats)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .py_3()
+                                    .rounded_lg()
+                                    .bg(rgb(ACCENT))
+                                    .text_color(rgb(ACCENT_DARK_TEXT))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(0x46e2a4)))
+                                    .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _e, _w, cx| {
+                                        this.active = !this.active;
+                                        cx.notify();
+                                    }))
+                                    .child(toggle_label),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .px_4()
+                                    .py_3()
+                                    .rounded_lg()
+                                    .bg(rgb(SURFACE))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(SURFACE_HOVER)))
+                                    .on_mouse_up(gpui::MouseButton::Left, cx.listener(|_this, _e, _w, cx| {
+                                        FORCE_QUIT.store(true, Ordering::SeqCst);
+                                        cx.quit();
+                                    }))
+                                    .child("Salir"),
+                            ),
+                    )
+                    .child(divider())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(div().text_xs().text_color(rgb(FAINT)).child("Conversiones al copiar"))
+                            .child(mapping_row("x.com · twitter.com", "vxtwitter.com"))
+                            .child(mapping_row("instagram.com", "kkinstagram.com"))
+                            .child(mapping_row("youtube.com/shorts/…", "iv.igerman.cc/latest…"))
+                            .child(mapping_row("bsky.app/profile/…", "fxbsky.app/…"))
+                            .child(mapping_row("tiktok.com/@user/video/…", "tiktokfix.com/…"))
+                            .child(mapping_row("facebook.com/reel/…", "embeds.now/…")),
+                    )
+                    .child(divider())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(div().text_xs().text_color(rgb(FAINT)).child(last_heading))
+                            .child(last),
+                    )
+                    .child(divider())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(div().text_xs().text_color(rgb(FAINT)).child("Arranque"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .w_full()
+                                    .py_1()
+                                    .cursor_pointer()
+                                    .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _e, _w, cx| {
+                                        this.toggle_autostart();
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(div().child("Iniciar con Windows"))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(MUTED))
+                                                    .child("Abre en la bandeja al iniciar sesión, sin ocupar la barra de tareas."),
+                                            ),
+                                    )
+                                    .child(toggle_switch(self.autostart_on)),
+                            )
+                            .when_some(auto_error, |this, e| this.child(e)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(FAINT))
+                    .child("Al cerrar la ventana, LinkFixer se queda en la bandeja junto al reloj. Haz clic en su icono para volver a abrirla; para salir del todo, menú de la bandeja → Salir."),
+            )
+    }
+}
+fn mapping_row(from: &'static str, to: &'static str) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .child(
+            div()
+                .text_sm()
+                .font_family("Consolas")
+                .text_color(rgb(MUTED))
+                .child(from),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().text_color(rgb(FAINT)).child("→"))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_family("Consolas")
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(ACCENT))
+                        .child(to),
+                ),
+        )
+}
+
+fn toggle_switch(on: bool) -> gpui::Div {
+    div()
+        .w_11()
+        .h_6()
+        .px_1()
+        .flex()
+        .items_center()
+        .rounded_full()
+        .bg(rgb(if on { ACCENT } else { SURFACE_HOVER }))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .flex_none()
+        .when(on, |this| this.justify_end())
+        .when(!on, |this| this.justify_start())
+        .child(
+            div()
+                .w_4()
+                .h_4()
+                .rounded_full()
+                .bg(rgb(if on { ACCENT_DARK_TEXT } else { MUTED })),
+        )
+}
+
+fn main() {
+    let background = std::env::args().any(|a| a == "--background");
+    application()
+        .with_assets(Assets)
+        .with_quit_mode(QuitMode::LastWindowClosed)
+        .run(move |cx: &mut App| {
+            let bounds = Bounds::centered(None, size(px(460.), px(660.)), cx);
+            cx.open_window(
+                WindowOptions {
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("LinkFixer".into()),
+                        ..Default::default()
+                    }),
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    show: !background,
+                    is_resizable: false,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    // X always minimizes to the tray; only FORCE_QUIT closes.
+                    window.on_window_should_close(cx, |window, _cx| {
+                        if FORCE_QUIT.load(Ordering::SeqCst) {
+                            true
+                        } else {
+                            hide_to_tray(window);
+                            false
+                        }
+                    });
+                    let handle = window.window_handle();
+                    let entity = cx.new(LinkFixer::new);
+                    let _ = entity.update(cx, |view, _cx| {
+                        view.window_handle = Some(handle);
+                    });
+                    entity
+                },
+            )
+            .detach_and_log_err(cx);
+            if !background {
+                cx.activate(true);
+            }
+        });
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_x_and_twitter() {
+        assert_eq!(
+            convert_links("https://x.com/user/status/123"),
+            "https://vxtwitter.com/user/status/123"
+        );
+        assert_eq!(
+            convert_links("https://twitter.com/user/status/123"),
+            "https://vxtwitter.com/user/status/123"
+        );
+        assert_eq!(
+            convert_links("https://mobile.twitter.com/user/status/1"),
+            "https://vxtwitter.com/user/status/1"
+        );
+    }
+
+    #[test]
+    fn converts_instagram_keeping_query() {
+        assert_eq!(
+            convert_links("https://www.instagram.com/reel/ABC/?igsh=xyz"),
+            "https://kkinstagram.com/reel/ABC/?igsh=xyz"
+        );
+        assert_eq!(
+            convert_links("instagram.com/p/ABC/"),
+            "kkinstagram.com/p/ABC/"
+        );
+    }
+
+    #[test]
+    fn converts_inside_text_and_ignores_case() {
+        assert_eq!(
+            convert_links("mira HTTPS://WWW.X.COM/u/status/1 please"),
+            "mira HTTPS://vxtwitter.com/u/status/1 please"
+        );
+        assert_eq!(
+            convert_links("x.com/u/status/1 and instagram.com/reel/X/"),
+            "vxtwitter.com/u/status/1 and kkinstagram.com/reel/X/"
+        );
+    }
+
+    #[test]
+    fn leaves_lookalikes_and_fixed_links_alone() {
+        for s in [
+            "https://x.com.evil.com/u/status/1",
+            "https://notx.com/u",
+            "https://fake-x.com/u",
+            "https://vxtwitter.com/u/status/1",
+            "https://kkinstagram.com/reel/X/",
+            "texto sin enlaces",
+            "",
+        ] {
+            assert_eq!(convert_links(s), s, "should not touch: {s}");
+        }
+    }
+
+    #[test]
+    fn watcher_converts_once_and_ignores_its_own_write() {
+        let mut w = WatcherState::default();
+        w.prime(Some("previo".into()));
+        assert_eq!(w.on_clipboard("previo", true), None);
+        let out = w.on_clipboard("https://x.com/u/status/1", true).unwrap();
+        assert_eq!(out.text, "https://vxtwitter.com/u/status/1");
+        assert_eq!((out.x, out.instagram), (1, 0));
+        // our own write comes back on the next poll: ignore it
+        assert_eq!(w.on_clipboard(&out.text, true), None);
+        // copying the original again later converts again
+        assert!(w.on_clipboard("https://x.com/u/status/1", true).is_some());
+    }
+
+    #[test]
+    fn watcher_paused_does_not_convert_later() {
+        let mut w = WatcherState::default();
+        assert_eq!(w.on_clipboard("https://x.com/u/status/9", false), None);
+        // resumed, but that content was already seen while paused
+        assert_eq!(w.on_clipboard("https://x.com/u/status/9", true), None);
+        assert!(w.on_clipboard("https://x.com/u/status/10", true).is_some());
+    }
+
+    #[test]
+    fn only_posts_convert() {
+        for s in [
+            "https://x.com/elonmusk",
+            "https://twitter.com/elonmusk",
+            "https://x.com/home",
+            "https://x.com/user?next=/status/1",
+            "https://instagram.com/username/",
+            "https://instagram.com/stories/username/1/",
+        ] {
+            assert_eq!(convert_links(s), s, "should not convert: {s}");
+        }
+        assert_eq!(
+            convert_links("https://x.com/user/status/1/photo/1"),
+            "https://vxtwitter.com/user/status/1/photo/1"
+        );
+        assert_eq!(
+            convert_links("https://x.com/i/status/99"),
+            "https://vxtwitter.com/i/status/99"
+        );
+        assert_eq!(
+            convert_links("https://instagram.com/p/ABC123/"),
+            "https://kkinstagram.com/p/ABC123/"
+        );
+    }
+
+    #[test]
+    fn counts_per_network() {
+        let c = convert_inner("x.com/a/status/1 e instagram.com/reel/X/ y x.com/b/status/2");
+        assert_eq!((c.x, c.instagram), (2, 1));
+        assert_eq!(c.last_network, Some(Network::X));
+    }
+
+    #[test]
+    fn only_youtube_videos_convert() {
+        assert_eq!(
+            convert_links("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            "https://iv.igerman.cc/latest_version?id=dQw4w9WgXcQ&itag=18&local=true"
+        );
+        assert_eq!(
+            convert_links("https://youtube.com/shorts/ABC123xyz"),
+            "https://iv.igerman.cc/latest_version?id=ABC123xyz&itag=18&local=true"
+        );
+        assert_eq!(
+            convert_links("https://m.youtube.com/shorts/ABC123xyz"),
+            "https://iv.igerman.cc/latest_version?id=ABC123xyz&itag=18&local=true"
+        );
+        assert_eq!(
+            convert_links("https://youtu.be/dQw4w9WgXcQ?si=xyz"),
+            "https://iv.igerman.cc/latest_version?id=dQw4w9WgXcQ&itag=18&local=true"
+        );
+        assert_eq!(
+            convert_links("https://music.youtube.com/watch?v=dQw4w9WgXcQ"),
+            "https://iv.igerman.cc/latest_version?id=dQw4w9WgXcQ&itag=18&local=true"
+        );
+        assert_eq!(
+            convert_links("mira youtube.com/shorts/ABC123xyz ahora"),
+            "mira iv.igerman.cc/latest_version?id=ABC123xyz&itag=18&local=true ahora"
+        );
+        for s in [
+            "https://youtube.com/@canal/videos",
+            "https://youtube.com/feed/trending",
+            "https://youtube.com/playlist?list=PL123",
+            "https://www.youtube.com/watch",
+            "https://koutube.com/watch?v=dQw4w9WgXcQ",
+            "https://iv.igerman.cc/latest_version?id=dQw4w9WgXcQ&itag=18&local=true",
+        ] {
+            assert_eq!(convert_links(s), s, "should not convert: {s}");
+        }
+        let c = convert_inner("youtube.com/shorts/A1 youtu.be/B2");
+        assert_eq!(c.youtube, 2);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn only_new_networks_convert() {
+        assert_eq!(
+            convert_links("https://bsky.app/profile/user.bsky.social/post/3abcXYZ"),
+            "https://fxbsky.app/profile/user.bsky.social/post/3abcXYZ"
+        );
+        assert_eq!(
+            convert_links("https://www.tiktok.com/@user/video/7374281606946671904"),
+            "https://www.tiktokfix.com/@user/video/7374281606946671904"
+        );
+        assert_eq!(
+            convert_links("https://vm.tiktok.com/AbC123xY/"),
+            "https://vm.tiktokfix.com/AbC123xY/"
+        );
+        assert_eq!(
+            convert_links("https://www.facebook.com/reel/2507028169813716"),
+            "https://embeds.now/facebook.com/reel/2507028169813716"
+        );
+        assert_eq!(
+            convert_links("https://www.facebook.com/watch/?v=2507028169813716"),
+            "https://embeds.now/facebook.com/watch/?v=2507028169813716"
+        );
+        assert_eq!(
+            convert_links("https://www.facebook.com/share/v/1FHuYwMnv6/"),
+            "https://embeds.now/facebook.com/share/v/1FHuYwMnv6/"
+        );
+        for s in [
+            "https://bsky.app/profile/user.bsky.social",
+            "https://www.tiktok.com/@user",
+            "https://www.facebook.com/nasa",
+            "https://fxbsky.app/profile/user.bsky.social/post/3abcXYZ",
+            "https://www.tiktokfix.com/@user/video/123",
+        ] {
+            assert_eq!(convert_links(s), s, "should not convert: {s}");
+        }
+        let c =
+            convert_inner("bsky.app/profile/u.bsky.social/post/aaa tiktok.com/@u/video/111 facebook.com/reel/222");
+        assert_eq!((c.bluesky, c.tiktok, c.facebook), (1, 1, 1));
+    }
+
+    #[test]
+    fn autostart_roundtrip() {
+        autostart::set(true).unwrap();
+        assert!(autostart::enabled());
+        autostart::set(false).unwrap();
+        assert!(!autostart::enabled());
+    }
+}
