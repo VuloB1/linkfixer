@@ -1,6 +1,6 @@
 [package]
 name = "linkfixer"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 
 [dependencies]
@@ -8,6 +8,9 @@ gpui = "0.3"
 gpui_platform = "0.3"
 arboard = "3"
 tray-icon = "0.28"
+ureq = "3"
+serde_json = "1"
+sha2 = "0.10"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(windows)'.dependencies]

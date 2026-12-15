@@ -429,50 +429,6 @@ struct TrayHandles {
     quit_id: tray_icon::menu::MenuId,
 }
 
-fn build_tray(autostart_on: bool) -> Option<TrayHandles> {
-    use tray_icon::menu::{
-        CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem,
-    };
-
-    let image = image::load_from_memory(include_bytes!("../assets/icon-256.png")).ok()?;
-    let rgba = image.to_rgba8();
-    let (width, height) = rgba.dimensions();
-    let icon = tray_icon::Icon::from_rgba(rgba.into_raw(), width, height).ok()?;
-
-    let open = MenuItem::with_id("open", "Abrir LinkFixer", true, None);
-    let pause = CheckMenuItem::with_id("pause", "Pausado", false, true, None);
-    let auto = CheckMenuItem::with_id("auto", "Iniciar con Windows", autostart_on, true, None);
-    let quit = MenuItem::with_id("quit", "Salir", true, None);
-
-    let menu = Menu::new();
-    let _ = menu.append(&open);
-    let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&pause);
-    let _ = menu.append(&auto);
-    let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&quit);
-
-    let icon = tray_icon::TrayIconBuilder::new()
-        .with_id("linkfixer")
-        .with_tooltip("LinkFixer — enlaces para Discord")
-        .with_menu(Box::new(menu))
-        .with_menu_on_left_click(false)
-        .with_icon(icon)
-        .build()
-        .ok()?;
-
-    Some(TrayHandles {
-        _icon: icon,
-        pause_item: pause,
-        auto_item: auto,
-        open_id: MenuId::from("open"),
-        pause_id: MenuId::from("pause"),
-        auto_id: MenuId::from("auto"),
-        quit_id: MenuId::from("quit"),
-    })
-}
-
-
 /// GPUI 0.3 has no hide/show for a single window, so closing to the tray
 /// hides our own window with Win32 directly. Lookup by title each time:
 /// closing/restoring are rare events, and no handle has to be cached.
@@ -539,6 +495,203 @@ fn hide_to_tray(window: &mut Window) {
     }
     window.minimize_window();
 }
+
+fn build_menu(
+    autostart_on: bool,
+    paused: bool,
+    update_tag: Option<&str>,
+) -> (
+    tray_icon::menu::Menu,
+    tray_icon::menu::CheckMenuItem,
+    tray_icon::menu::CheckMenuItem,
+) {
+    use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+    let menu = Menu::new();
+    if let Some(tag) = update_tag {
+        let upd = MenuItem::with_id("update", format!("Actualizar a {tag}"), true, None);
+        let _ = menu.append(&upd);
+        let _ = menu.append(&PredefinedMenuItem::separator());
+    }
+    let open = MenuItem::with_id("open", "Abrir LinkFixer", true, None);
+    let pause = CheckMenuItem::with_id("pause", "Pausado", paused, true, None);
+    let auto = CheckMenuItem::with_id("auto", "Iniciar con Windows", autostart_on, true, None);
+    let check = MenuItem::with_id("checkupdate", "Buscar actualizaciones…", true, None);
+    let quit = MenuItem::with_id("quit", "Salir", true, None);
+    let _ = menu.append(&open);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&pause);
+    let _ = menu.append(&auto);
+    let _ = menu.append(&check);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&quit);
+    (menu, pause, auto)
+}
+
+fn build_tray(autostart_on: bool) -> Option<TrayHandles> {
+    use tray_icon::menu::MenuId;
+
+    let image = image::load_from_memory(include_bytes!("../assets/icon-256.png")).ok()?;
+    let rgba = image.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let icon = tray_icon::Icon::from_rgba(rgba.into_raw(), width, height).ok()?;
+
+    let (menu, pause, auto) = build_menu(autostart_on, false, None);
+
+    let icon = tray_icon::TrayIconBuilder::new()
+        .with_id("linkfixer")
+        .with_tooltip("LinkFixer — enlaces para Discord")
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .with_icon(icon)
+        .build()
+        .ok()?;
+
+    Some(TrayHandles {
+        _icon: icon,
+        pause_item: pause,
+        auto_item: auto,
+        open_id: MenuId::from("open"),
+        pause_id: MenuId::from("pause"),
+        auto_id: MenuId::from("auto"),
+        quit_id: MenuId::from("quit"),
+    })
+}
+/// A newer release found on GitHub. Fetching it sends nothing personal:
+/// a plain GET with a generic User-Agent, no id, no telemetry.
+#[derive(Clone, Debug)]
+struct ReleaseInfo {
+    tag: String,
+    version: (u64, u64, u64),
+    asset_url: String,
+    asset_size: Option<u64>,
+    digest: Option<String>,
+}
+
+#[derive(Default)]
+struct UpdateShared {
+    latest: Option<ReleaseInfo>,
+    force_check: bool,
+}
+
+fn version_tuple(tag: &str) -> (u64, u64, u64) {
+    let clean = tag.trim().trim_start_matches('v');
+    let core = clean.split('-').next().unwrap_or(clean);
+    let mut parts = core.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+fn current_version() -> (u64, u64, u64) {
+    version_tuple(env!("CARGO_PKG_VERSION"))
+}
+
+const UPDATE_UA: &str = concat!(
+    "LinkFixer/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/VuloB1/linkfixer)"
+);
+
+fn parse_release(json: &str) -> Result<ReleaseInfo, String> {
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let tag = v["tag_name"].as_str().ok_or("sin tag_name")?.to_owned();
+    let assets = v["assets"].as_array().ok_or("sin assets")?;
+    let asset = assets
+        .iter()
+        .find(|a| a["name"].as_str() == Some("LinkFixer-Setup.exe"))
+        .ok_or("sin instalador en la release")?;
+    Ok(ReleaseInfo {
+        version: version_tuple(&tag),
+        tag,
+        asset_url: asset["browser_download_url"]
+            .as_str()
+            .ok_or("sin url de descarga")?
+            .to_owned(),
+        asset_size: asset["size"].as_u64(),
+        digest: asset["digest"]
+            .as_str()
+            .map(|d| d.trim_start_matches("sha256:").to_owned()),
+    })
+}
+
+fn fetch_latest() -> Result<ReleaseInfo, String> {
+    let mut resp = ureq::get("https://api.github.com/repos/VuloB1/linkfixer/releases/latest")
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", UPDATE_UA)
+        .call()
+        .map_err(|e| e.to_string())?;
+    let text = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    parse_release(&text)
+}
+
+/// Downloads the installer to a temp file and verifies it against the
+/// size and SHA-256 digest published with the release. Runs only after
+/// the user accepts the update.
+fn download_installer(info: &ReleaseInfo) -> Result<std::path::PathBuf, String> {
+    use std::io::Read;
+    let mut resp = ureq::get(&info.asset_url)
+        .header("User-Agent", UPDATE_UA)
+        .call()
+        .map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    resp.body_mut()
+        .as_reader()
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if let Some(size) = info.asset_size {
+        if bytes.len() as u64 != size {
+            return Err("descarga incompleta (tamano distinto)".into());
+        }
+    }
+    if let Some(expected) = &info.digest {
+        use sha2::{Digest, Sha256};
+        let actual: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if actual != *expected {
+            return Err("la descarga no coincide con el hash publicado".into());
+        }
+    }
+    let path = std::env::temp_dir().join(format!(
+        "LinkFixer-Setup-{}.exe",
+        info.tag.trim_start_matches('v')
+    ));
+    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+/// Checks shortly after startup and then every 6 hours. Failures are
+/// silent and simply retry on the next cycle.
+fn spawn_update_thread(shared: std::sync::Arc<std::sync::Mutex<UpdateShared>>) {
+    std::thread::spawn(move || {
+        let mut wait_secs = 10u64;
+        loop {
+            let mut slept = 0u64;
+            while slept < wait_secs {
+                std::thread::sleep(Duration::from_secs(1));
+                slept += 1;
+                if shared.lock().map(|s| s.force_check).unwrap_or(false) {
+                    break;
+                }
+            }
+            if let Ok(mut s) = shared.lock() {
+                s.force_check = false;
+            }
+            if let Ok(info) = fetch_latest() {
+                if let Ok(mut s) = shared.lock() {
+                    s.latest = Some(info);
+                }
+            }
+            wait_secs = 6 * 60 * 60;
+        }
+    });
+}
 // Direction: "instrument" — dark neutral surfaces, one green accent kept for
 // state/action only, hairline borders, 4px spacing steps, mono for links.
 const BG: u32 = 0x101216;
@@ -567,7 +720,12 @@ struct LinkFixer {
     last_converted: Option<String>,
     window_handle: Option<AnyWindowHandle>,
     close_guard_registered: bool,
-    _watcher: Task<()>, 
+    update_available: Option<ReleaseInfo>,
+    update_downloading: bool,
+    update_started: bool,
+    update_error: Option<String>,
+    update_dismissed: Option<String>,
+    _watcher: Task<()>,  
 }
 
 fn trunc(s: &str, max: usize) -> String {
@@ -585,13 +743,16 @@ fn divider() -> gpui::Div {
 impl LinkFixer {
     fn new(cx: &mut Context<Self>) -> Self {
         let autostart_on = autostart::enabled();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(UpdateShared::default()));
+        spawn_update_thread(shared.clone());
         let watcher = cx.spawn(async move |this, cx| {
             // The tray icon lives in this task for the app's whole lifetime.
-            let tray = build_tray(autostart_on);
+            let mut tray = build_tray(autostart_on);
             let mut state = WatcherState::default();
             state.prime(read_clipboard(), clipboard_sequence()); // never touch what was already there
             let mut synced_pause: Option<bool> = None;
             let mut synced_auto: Option<bool> = None;
+            let mut synced_update_tag: Option<String> = None;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(250))
@@ -601,6 +762,7 @@ impl LinkFixer {
                 let mut toggle_pause = false;
                 let mut toggle_auto = false;
                 let mut quit = false;
+                let mut start_download = false;
 
                 while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
                     match event {
@@ -625,10 +787,28 @@ impl LinkFixer {
                             toggle_auto = true;
                         } else if event.id == tray.quit_id {
                             quit = true;
+                        } else if event.id == tray_icon::menu::MenuId::from("update") {
+                            start_download = true;
+                        } else if event.id == tray_icon::menu::MenuId::from("checkupdate") {
+                            if let Ok(mut s) = shared.lock() {
+                                s.force_check = true;
+                            }
                         }
                     }
                 }
 
+                let mut new_update: Option<ReleaseInfo> = None;
+                if let Ok(s) = shared.lock() {
+                    if let Some(info) = &s.latest {
+                        if info.version > current_version()
+                            && synced_update_tag.as_ref() != Some(&info.tag)
+                        {
+                            new_update = Some(info.clone());
+                        }
+                    }
+                }
+
+                let mut want_download: Option<ReleaseInfo> = None;
                 let updated = this.update(cx, |view, cx| {
                     if toggle_pause {
                         view.active = !view.active;
@@ -643,6 +823,17 @@ impl LinkFixer {
                         FORCE_QUIT.store(true, Ordering::SeqCst);
                         cx.quit();
                     }
+                    if let Some(info) = &new_update {
+                        view.update_available = Some(info.clone());
+                    }
+                    if start_download {
+                        view.update_downloading = true;
+                        view.update_error = None;
+                    }
+                    if view.update_downloading && !view.update_started {
+                        view.update_started = true;
+                        want_download = view.update_available.clone();
+                    }
                     let seq = clipboard_sequence();
                     if seq != state.last_sequence {
                         state.last_sequence = seq;
@@ -650,14 +841,14 @@ impl LinkFixer {
                             if let Some(converted) = state.on_clipboard(&text, view.active) {
                                 write_clipboard(&converted.text);
                                 state.last_sequence = clipboard_sequence();
-                            view.count_x += converted.x;
-                            view.count_instagram += converted.instagram;
-                            view.count_youtube += converted.youtube;
-                            view.count_bluesky += converted.bluesky;
-                            view.count_tiktok += converted.tiktok;
-                            view.count_facebook += converted.facebook;
-                            view.last_network = converted.last_network;
-                            view.last_converted = Some(converted.text);
+                                view.count_x += converted.x;
+                                view.count_instagram += converted.instagram;
+                                view.count_youtube += converted.youtube;
+                                view.count_bluesky += converted.bluesky;
+                                view.count_tiktok += converted.tiktok;
+                                view.count_facebook += converted.facebook;
+                                view.last_network = converted.last_network;
+                                view.last_converted = Some(converted.text);
                                 view.last_original = Some(text);
                                 cx.notify();
                             }
@@ -668,7 +859,7 @@ impl LinkFixer {
 
                 match updated {
                     Ok((active, auto)) => {
-                        if let Some(tray) = &tray {
+                        if let Some(tray) = &mut tray {
                             if synced_pause != Some(active) {
                                 tray.pause_item.set_checked(!active);
                                 synced_pause = Some(active);
@@ -678,8 +869,45 @@ impl LinkFixer {
                                 synced_auto = Some(auto);
                             }
                         }
+                        if let Some(info) = &new_update {
+                            synced_update_tag = Some(info.tag.clone());
+                            if let Some(tray) = &mut tray {
+                                let (menu, pause_item, auto_item) =
+                                    build_menu(auto, !active, Some(&info.tag));
+                                tray.pause_item = pause_item;
+                                tray.auto_item = auto_item;
+                                synced_pause = None;
+                                synced_auto = None;
+                                let _ = tray._icon.set_menu(Some(Box::new(menu)));
+                            }
+                        }
                     }
                     Err(_) => break,
+                }
+
+                if let Some(info) = want_download {
+                    let downloaded =
+                        cx.background_spawn(async move { download_installer(&info) }).await;
+                    match downloaded {
+                        Ok(path) => {
+                            let _ = std::process::Command::new(&path)
+                                .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
+                                .spawn();
+                            let _ = this.update(cx, |_view, cx| {
+                                FORCE_QUIT.store(true, Ordering::SeqCst);
+                                cx.quit();
+                            });
+                            break;
+                        }
+                        Err(e) => {
+                            let _ = this.update(cx, |view, cx| {
+                                view.update_downloading = false;
+                                view.update_started = false;
+                                view.update_error = Some(e);
+                                cx.notify();
+                            });
+                        }
+                    }
                 }
             }
         });
@@ -698,6 +926,11 @@ impl LinkFixer {
             last_converted: None,
             window_handle: None,
             close_guard_registered: false,
+            update_available: None,
+            update_downloading: false,
+            update_started: false,
+            update_error: None,
+            update_dismissed: None,
             _watcher: watcher,
         }
     }
@@ -782,6 +1015,91 @@ impl Render for LinkFixer {
             .auto_error
             .as_ref()
             .map(|e| div().text_xs().text_color(rgb(AMBER)).child(e.clone()));
+        let banner = self.update_available.as_ref().map(|info| {
+            let tag = info.tag.clone();
+            let downloading = self.update_downloading;
+            let error = self.update_error.clone();
+            div()
+                .w_full()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .bg(rgb(SURFACE_HOVER))
+                .border_1()
+                .border_color(rgb(ACCENT))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .w_full()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("Nueva versión {tag} disponible")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(rgb(ACCENT))
+                                        .text_color(rgb(ACCENT_DARK_TEXT))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .cursor_pointer()
+                                        .when(!downloading, |this| {
+                                            this.on_mouse_up(
+                                                gpui::MouseButton::Left,
+                                                cx.listener(|this, _e, _w, cx| {
+                                                    this.update_downloading = true;
+                                                    this.update_error = None;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        })
+                                        .child(if downloading {
+                                            "Descargando…"
+                                        } else {
+                                            "Actualizar ahora"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(rgb(BORDER))
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .on_mouse_up(
+                                            gpui::MouseButton::Left,
+                                            cx.listener({
+                                                let tag = tag.clone();
+                                                move |this, _e, _w, cx| {
+                                                    this.update_dismissed = Some(tag.clone());
+                                                    this.update_available = None;
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        )
+                                        .child("Más tarde"),
+                                ),
+                        ),
+                )
+                .when_some(error, |this, e| {
+                    this.child(div().text_xs().text_color(rgb(AMBER)).child(e))
+                })
+        });
 
         div()
             .size_full()
@@ -823,6 +1141,7 @@ impl Render for LinkFixer {
                     .flex()
                     .flex_col()
                     .gap_1()
+                    .when_some(banner, |this, b| this.child(b))
                     .child(
                         div()
                             .flex()
@@ -1016,7 +1335,7 @@ fn main() {
         .with_assets(Assets)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
-            let bounds = Bounds::centered(None, size(px(460.), px(660.)), cx);
+            let bounds = Bounds::centered(None, size(px(460.), px(700.)), cx);
             cx.open_window(
                 WindowOptions {
                     titlebar: Some(TitlebarOptions {
@@ -1126,6 +1445,7 @@ mod tests {
         // copying the original again later converts again
         assert!(w.on_clipboard("https://x.com/u/status/1", true).is_some());
     }
+
 
     #[test]
     fn watcher_paused_skips_until_recopied() {
@@ -1251,6 +1571,22 @@ mod tests {
         let c =
             convert_inner("bsky.app/profile/u.bsky.social/post/aaa tiktok.com/@u/video/111 facebook.com/reel/222");
         assert_eq!((c.bluesky, c.tiktok, c.facebook), (1, 1, 1));
+    }
+
+    #[test]
+    fn parses_release_and_versions() {
+        assert!(version_tuple("v1.10.0") > version_tuple("1.9.9"));
+        assert_eq!(version_tuple("v1.2.3-beta"), (1, 2, 3));
+        assert!(version_tuple("v1.2.0") > current_version());
+        let info = parse_release(
+            r#"{"tag_name":"v1.2.0","assets":[{"name":"otro.zip","browser_download_url":"https://example.com/x.zip"},{"name":"LinkFixer-Setup.exe","browser_download_url":"https://example.com/LinkFixer-Setup.exe","size":123,"digest":"sha256:ab12"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(info.tag, "v1.2.0");
+        assert_eq!(info.version, (1, 2, 0));
+        assert_eq!(info.asset_url, "https://example.com/LinkFixer-Setup.exe");
+        assert_eq!(info.asset_size, Some(123));
+        assert_eq!(info.digest.as_deref(), Some("ab12"));
     }
 
     #[test]

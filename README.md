@@ -41,9 +41,13 @@ El enlace ya estará convertido. Detalles útiles:
 - **Iniciar con Windows**: interruptor en la ventana (también en el instalador). Solo entonces escribe una entrada en `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, y al desactivarlo la borra. Arranca oculto en la bandeja.
 - **Estadísticas**: la ventana cuenta en memoria los enlaces convertidos de la sesión por red. No guarda ninguna lista ni escribe archivos.
 
+## Actualizaciones automáticas
+
+Al abrirse y cada 6 horas, LinkFixer consulta las releases públicas de este repo en GitHub. Si hay una versión más nueva, verás un aviso en la ventana y en el menú de la bandeja («Actualizar a vX.Y.Z»); la descarga solo empieza cuando lo aceptas, se verifica el hash SHA-256 publicado con la release y se instala en silencio, reabriendo la app ya actualizada. Desde la bandeja también puedes forzar una búsqueda con «Buscar actualizaciones…».
+
 ## Privacidad
 
-- La aplicación no hace peticiones de red, no tiene cuenta ni telemetría y no escribe archivos. Solo lee y escribe el texto del portapapeles cuando copias algo nuevo.
+- La aplicación no tiene cuenta ni telemetría y no escribe archivos. Su única conexión es buscar actualizaciones en GitHub (sin enviar ningún dato personal; la descarga solo ocurre si aceptas la actualización). La conversión de enlaces es 100 % local: solo lee y escribe el texto del portapapeles.
 - Transparencia total en el sistema: no se inicia solo salvo que actives el interruptor, no instala servicios ni tareas programadas, y vive visible en la bandeja con su icono y su menú.
 - Ten en cuenta que el enlace convertido apunta al servicio comunitario de cada red (tabla superior). Cuando Discord o Telegram lo previsualizan, son ellos quienes contactan con ese servicio para obtener el vídeo, igual que harían con el enlace original en X o Instagram.
 

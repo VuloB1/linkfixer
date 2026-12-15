@@ -1,5 +1,5 @@
 #define MyAppName "LinkFixer"
-#define MyAppVersion "1.0.1"
+#define MyAppVersion "1.1.0"
 #define MyAppExeName "linkfixer.exe"
 
 [Setup]
@@ -42,7 +42,7 @@ Name: "{group}\Desinstalar LinkFixer"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "Abrir LinkFixer"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "Abrir LinkFixer"; Flags: nowait postinstall
 
 [Code]
 procedure KillLinkFixer;
