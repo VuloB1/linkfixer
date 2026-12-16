@@ -21,6 +21,7 @@ Funciona en segundo plano desde la bandeja del sistema. Es gratis, de código ab
 | Bluesky | Posts (`/profile/…/post/…`) | `fxbsky.app` |
 | TikTok | Vídeos y fotos (`/@user/video/…`), enlaces cortos `vm.`/`vt.` | `tiktokfix.com` (conserva el subdominio) |
 | Facebook | Reels, `watch?v=`, vídeos de página y enlaces de compartir (`/share/…`) | `embeds.now/facebook.com/…` |
+| Reddit | Posts (`/r/…/comments/…` y enlaces cortos `/r/…/s/…`) | `vxreddit.com` |
 
 Los perfiles, la página principal y cualquier ruta que no sea una publicación quedan intactos. En YouTube se entrega el archivo en 360p (itag 18) y se limpian los parámetros de rastreo (`si`, `feature=share`); en el resto se conserva la ruta y la query originales.
 

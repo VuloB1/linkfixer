@@ -51,6 +51,7 @@ enum Network {
     Bluesky,
     TikTok,
     Facebook,
+    Reddit,
 }
 
 impl Network {
@@ -62,6 +63,7 @@ impl Network {
             Network::Bluesky => "Bluesky",
             Network::TikTok => "TikTok",
             Network::Facebook => "Facebook",
+            Network::Reddit => "Reddit",
         }
     }
 }
@@ -77,6 +79,7 @@ struct Converted {
     bluesky: u64,
     tiktok: u64,
     facebook: u64,
+    reddit: u64,
     last_network: Option<Network>,
 }
 
@@ -86,7 +89,7 @@ struct Converted {
 /// the path right after it is a post: `/status/` on X, `/reel/` or `/p/` on
 /// Instagram, a Bluesky post, a TikTok video/photo, or a Facebook
 /// reel/watch/video. Profiles and every other page stay exactly as copied.
-const REPLACEMENTS: [(&str, &str, Network); 16] = [
+const REPLACEMENTS: [(&str, &str, Network); 20] = [
     ("www.instagram.com", "kkinstagram.com", Network::Instagram),
     ("mobile.twitter.com", "vxtwitter.com", Network::X),
     ("www.twitter.com", "vxtwitter.com", Network::X),
@@ -102,6 +105,10 @@ const REPLACEMENTS: [(&str, &str, Network); 16] = [
     ("tiktok.com", "tiktokfix.com", Network::TikTok),
     ("facebook.com", "embeds.now/facebook.com", Network::Facebook),
     ("bsky.app", "fxbsky.app", Network::Bluesky),
+    ("www.reddit.com", "vxreddit.com", Network::Reddit),
+    ("old.reddit.com", "vxreddit.com", Network::Reddit),
+    ("np.reddit.com", "vxreddit.com", Network::Reddit),
+    ("reddit.com", "vxreddit.com", Network::Reddit),
     ("x.com", "vxtwitter.com", Network::X),
 ];
 
@@ -211,6 +218,7 @@ fn path_is_post(rest: &str, network: Network, host: &str) -> bool {
             path.starts_with("/profile/") && path.contains("/post/") && seg_after("/post/")
         }
         Network::TikTok => path.starts_with("/@") && (seg_after("/video/") || seg_after("/photo/")),
+        Network::Reddit => seg_after("/comments/") || seg_after("/s/"),
         Network::Facebook => {
             if seg_after("/reel/") || seg_after("/videos/") || seg_after("/share/") {
                 return true;
@@ -241,6 +249,7 @@ fn convert_inner(text: &str) -> Converted {
         bluesky: 0,
         tiktok: 0,
         facebook: 0,
+        reddit: 0,
         last_network: None,
     };
     let mut copied = 0;
@@ -302,6 +311,7 @@ fn convert_inner(text: &str) -> Converted {
                     Network::Bluesky => out.bluesky += 1,
                     Network::TikTok => out.tiktok += 1,
                     Network::Facebook => out.facebook += 1,
+                    Network::Reddit => out.reddit += 1,
                 }
                 out.last_network = Some(network);
                 i += from.len();
@@ -715,6 +725,7 @@ struct LinkFixer {
     count_bluesky: u64,
     count_tiktok: u64,
     count_facebook: u64,
+    count_reddit: u64,
     last_network: Option<Network>,
     last_original: Option<String>,
     last_converted: Option<String>,
@@ -847,6 +858,7 @@ impl LinkFixer {
                                 view.count_bluesky += converted.bluesky;
                                 view.count_tiktok += converted.tiktok;
                                 view.count_facebook += converted.facebook;
+                            view.count_reddit += converted.reddit;
                                 view.last_network = converted.last_network;
                                 view.last_converted = Some(converted.text);
                                 view.last_original = Some(text);
@@ -921,6 +933,7 @@ impl LinkFixer {
             count_bluesky: 0,
             count_tiktok: 0,
             count_facebook: 0,
+            count_reddit: 0,
             last_network: None,
             last_original: None,
             last_converted: None,
@@ -982,13 +995,14 @@ impl Render for LinkFixer {
             ("En pausa", AMBER, "Reanudar vigilancia")
         };
         let stats = format!(
-            "X {} · IG {} · YT {} · BS {} · TT {} · FB {}",
+            "X {} · IG {} · YT {} · BS {} · TT {} · FB {} · RD {}",
             self.count_x,
             self.count_instagram,
             self.count_youtube,
             self.count_bluesky,
             self.count_tiktok,
-            self.count_facebook
+            self.count_facebook,
+            self.count_reddit
         );
         let last_heading = match self.last_network {
             Some(network) => format!("Última conversión · {}", network.label()),
@@ -1163,7 +1177,7 @@ impl Render for LinkFixer {
                             .items_center()
                             .justify_between()
                             .w_full()
-                            .child(div().text_sm().text_color(rgb(MUTED)).child("Esta sesión"))
+                            .child(div().text_sm().text_color(rgb(MUTED)).child("Sesión"))
                             .child(div().text_xs().font_family("Consolas").child(stats)),
                     )
                     .child(
@@ -1221,7 +1235,8 @@ impl Render for LinkFixer {
                             .child(mapping_row("youtube.com/shorts/…", "iv.igerman.cc/latest…"))
                             .child(mapping_row("bsky.app/profile/…", "fxbsky.app/…"))
                             .child(mapping_row("tiktok.com/@user/video/…", "tiktokfix.com/…"))
-                            .child(mapping_row("facebook.com/reel/…", "embeds.now/…")),
+                            .child(mapping_row("facebook.com/reel/…", "embeds.now/…"))
+                            .child(mapping_row("reddit.com/r/…", "vxreddit.com/r/…")),
                     )
                     .child(divider())
                     .child(
@@ -1587,6 +1602,31 @@ mod tests {
         assert_eq!(info.asset_url, "https://example.com/LinkFixer-Setup.exe");
         assert_eq!(info.asset_size, Some(123));
         assert_eq!(info.digest.as_deref(), Some("ab12"));
+    }
+
+    #[test]
+    fn only_reddit_posts_convert() {
+        assert_eq!(
+            convert_links("https://www.reddit.com/r/ArgenGaming/comments/1yj8m4q/lograron_ejecutar_el_emulador_ps6sx2_dentro_de/"),
+            "https://vxreddit.com/r/ArgenGaming/comments/1yj8m4q/lograron_ejecutar_el_emulador_ps6sx2_dentro_de/"
+        );
+        assert_eq!(
+            convert_links("https://www.reddit.com/r/ArgenGaming/s/z7vTZpz9ut"),
+            "https://vxreddit.com/r/ArgenGaming/s/z7vTZpz9ut"
+        );
+        assert_eq!(
+            convert_links("https://www.reddit.com/r/PreguntasReddit/comments/1yln4kt/cu%C3%A1l_es_ese_secreto_que_te_llevar%C3%A1s_a_la_tumba/"),
+            "https://vxreddit.com/r/PreguntasReddit/comments/1yln4kt/cu%C3%A1l_es_ese_secreto_que_te_llevar%C3%A1s_a_la_tumba/"
+        );
+        for s in [
+            "https://www.reddit.com/r/PreguntasReddit/",
+            "https://www.reddit.com/user/someone",
+            "https://vxreddit.com/r/ArgenGaming/comments/1yj8m4q/x/",
+        ] {
+            assert_eq!(convert_links(s), s, "should not convert: {s}");
+        }
+        let c = convert_inner("reddit.com/r/a/comments/1x1/slug reddit.com/r/b/s/AbC123");
+        assert_eq!(c.reddit, 2);
     }
 
     #[test]

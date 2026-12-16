@@ -2916,7 +2916,7 @@ checksum = "4d9aae57673c1a235149777a74d152f3210ebd3e3b13346d2cdb6809e566bd3c"
 
 [[package]]
 name = "linkfixer"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "arboard",
  "gpui",
