@@ -1,9 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="LinkFixer: letras V y K">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="LinkFixer">
   <title>LinkFixer</title>
-  <rect x="10" y="10" width="236" height="236" rx="54" fill="#15171D"/>
-  <rect x="19" y="19" width="218" height="218" rx="47" fill="none" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="2"/>
-  <path d="M40 70 L90 186 L136 70" fill="none" stroke="#F2F4F8" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M188 70 V186" fill="none" stroke="#3ED598" stroke-width="28" stroke-linecap="round"/>
-  <path d="M216 70 L188 122" fill="none" stroke="#3ED598" stroke-width="28" stroke-linecap="round"/>
-  <path d="M194 128 L222 186" fill="none" stroke="#3ED598" stroke-width="28" stroke-linecap="round"/>
+  <rect width="256" height="256" rx="54" fill="#05070A"/>
+  <path fill="#20E5DD" d="M41.33 43.00 L44.30 47.83 L108.88 128.00 L40.96 213.00 L89.21 199.27 L127.81 151.01 L167.16 199.64 L215.04 213.00 L147.12 128.37 L215.04 43.00 L167.53 55.99 L128.19 105.36 L125.22 102.76 L88.10 55.99 Z"/>
 </svg>

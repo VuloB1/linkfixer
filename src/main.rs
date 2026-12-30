@@ -1,13 +1,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-//! LinkFixer: convierte en el portapapeles x.com/twitter.com -> vxtwitter.com
-//! e instagram.com -> kkinstagram.com, y los videos de youtube.com/youtu.be al
-//! archivo directo en iv.igerman.cc, para que Discord y Telegram
-//! reproduzcan el video en el chat. Local y visible: sin red, sin hooks ni inyeccion. Solo lee y
-//! escribe el texto del portapapeles cuando el usuario copia algo. Vive en
-//! la bandeja del sistema; cerrar la ventana la oculta en la bandeja, y el unico
-//! arranque automatico posible es el interruptor "Iniciar con Windows"
-//! (HKCU\...\Run, quitado al apagarlo), que abre la app oculta en la bandeja.
+//! LinkFixer: convierte en el portapapeles los posts de X, Instagram, Bluesky,
+//! TikTok, Facebook, Reddit y YouTube a enlaces que Discord y Telegram
+//! reproducen en el chat. Local y visible: la conversion no usa red, ni hooks
+//! ni inyeccion. Solo lee y escribe el texto del portapapeles. Vive en la
+//! bandeja; cerrar la ventana la oculta, y el unico arranque automatico es
+//! "Iniciar con Windows" (HKCU\...\Run), que abre la app oculta.
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +15,7 @@ use gpui::{
     AnyWindowHandle, App, AssetSource, Bounds, Context, FontWeight, InteractiveElement,
     IntoElement,
     ParentElement, QuitMode, Render, SharedString, Styled, Task, TaskExt, TitlebarOptions,
-    Window, WindowBounds, WindowOptions, div, img, prelude::*, px, rgb, size,
+    Window, WindowBounds, WindowControlArea, WindowOptions, div, img, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
 
@@ -32,17 +30,18 @@ impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
         Ok(match path {
             "icon.png" => Some(Cow::Borrowed(include_bytes!("../assets/icon-256.png"))),
+            "mark.png" => Some(Cow::Borrowed(include_bytes!("../assets/mark.png"))),
             _ => None,
         })
     }
 
     fn list(&self, _path: &str) -> gpui::Result<Vec<SharedString>> {
-        Ok(vec!["icon.png".into()])
+        Ok(vec!["icon.png".into(), "mark.png".into()])
     }
 }
 
 
-/// Which network a converted link belongs to (for the session statistics).
+/// Which network a converted link belongs to (for the saved counters).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Network {
     X,
@@ -57,7 +56,7 @@ enum Network {
 impl Network {
     fn label(self) -> &'static str {
         match self {
-            Network::X => "X/Twitter",
+            Network::X => "X",
             Network::Instagram => "Instagram",
             Network::YouTube => "YouTube",
             Network::Bluesky => "Bluesky",
@@ -66,6 +65,16 @@ impl Network {
             Network::Reddit => "Reddit",
         }
     }
+
+    const ALL: [Network; 7] = [
+        Network::X,
+        Network::Instagram,
+        Network::YouTube,
+        Network::Bluesky,
+        Network::TikTok,
+        Network::Facebook,
+        Network::Reddit,
+    ];
 }
 
 /// Outcome of converting one clipboard text: the new text plus how many
@@ -380,6 +389,108 @@ fn write_clipboard(text: &str) {
     // shortcut: set_text replaces the whole clipboard as plain text; fine for
     // copied links, and the pause button covers text you do not want touched.
     let _ = arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text.to_owned()));
+}
+
+fn open_discord() {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", "discord://"])
+            .spawn();
+    }
+}
+
+/// Lifetime counters only: total and per network. Never stores links.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Stats {
+    total: u64,
+    x: u64,
+    instagram: u64,
+    youtube: u64,
+    bluesky: u64,
+    tiktok: u64,
+    facebook: u64,
+    reddit: u64,
+}
+
+impl Stats {
+    fn count(&self, network: Network) -> u64 {
+        match network {
+            Network::X => self.x,
+            Network::Instagram => self.instagram,
+            Network::YouTube => self.youtube,
+            Network::Bluesky => self.bluesky,
+            Network::TikTok => self.tiktok,
+            Network::Facebook => self.facebook,
+            Network::Reddit => self.reddit,
+        }
+    }
+
+    fn add(&mut self, converted: &Converted) {
+        self.x += converted.x;
+        self.instagram += converted.instagram;
+        self.youtube += converted.youtube;
+        self.bluesky += converted.bluesky;
+        self.tiktok += converted.tiktok;
+        self.facebook += converted.facebook;
+        self.reddit += converted.reddit;
+        self.total += converted.x
+            + converted.instagram
+            + converted.youtube
+            + converted.bluesky
+            + converted.tiktok
+            + converted.facebook
+            + converted.reddit;
+    }
+
+}
+
+fn stats_path() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("LinkFixer").join("counts.json")
+}
+
+fn parse_stats(json: &str) -> Stats {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Stats::default();
+    };
+    let n = |key: &str| v[key].as_u64().unwrap_or(0);
+    Stats {
+        total: n("total"),
+        x: n("x"),
+        instagram: n("instagram"),
+        youtube: n("youtube"),
+        bluesky: n("bluesky"),
+        tiktok: n("tiktok"),
+        facebook: n("facebook"),
+        reddit: n("reddit"),
+    }
+}
+
+fn load_stats() -> Stats {
+    std::fs::read_to_string(stats_path())
+        .map(|s| parse_stats(&s))
+        .unwrap_or_default()
+}
+
+fn save_stats(stats: &Stats) {
+    let path = stats_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let json = serde_json::json!({
+        "total": stats.total,
+        "x": stats.x,
+        "instagram": stats.instagram,
+        "youtube": stats.youtube,
+        "bluesky": stats.bluesky,
+        "tiktok": stats.tiktok,
+        "facebook": stats.facebook,
+        "reddit": stats.reddit,
+    });
+    let _ = std::fs::write(path, json.to_string());
 }
 
 
@@ -702,33 +813,28 @@ fn spawn_update_thread(shared: std::sync::Arc<std::sync::Mutex<UpdateShared>>) {
         }
     });
 }
-// Direction: "instrument" — dark neutral surfaces, one green accent kept for
-// state/action only, hairline borders, 4px spacing steps, mono for links.
-const BG: u32 = 0x101216;
-const SURFACE: u32 = 0x171a20;
-const SURFACE_HOVER: u32 = 0x1e222b;
-const BORDER: u32 = 0x2a2f3a;
-const INK: u32 = 0xeceff4;
-const MUTED: u32 = 0x9aa3b2;
-const FAINT: u32 = 0x6b7484;
-const ACCENT: u32 = 0x3ed598;
-const ACCENT_DARK_TEXT: u32 = 0x0b120e;
+const BG: u32 = 0x0a0d12;
+const SURFACE: u32 = 0x11151c;
+const SURFACE_HOVER: u32 = 0x161c25;
+const BORDER: u32 = 0x1e2530;
+const INK: u32 = 0xeaf0f5;
+const MUTED: u32 = 0x8b98aa;
+const ACCENT: u32 = 0x20e5dd;
+const ACCENT_PRESS: u32 = 0x1bbeb8;
+const ACCENT_INK: u32 = 0x05201e;
+const DANGER: u32 = 0xff7a7a;
 const AMBER: u32 = 0xf2c14e;
 
 struct LinkFixer {
     active: bool,
     autostart_on: bool,
     auto_error: Option<String>,
-    count_x: u64,
-    count_instagram: u64,
-    count_youtube: u64,
-    count_bluesky: u64,
-    count_tiktok: u64,
-    count_facebook: u64,
-    count_reddit: u64,
+    stats: Stats,
     last_network: Option<Network>,
     last_original: Option<String>,
     last_converted: Option<String>,
+    convert_error: Option<String>,
+    copy_note: Option<String>,
     window_handle: Option<AnyWindowHandle>,
     close_guard_registered: bool,
     update_available: Option<ReleaseInfo>,
@@ -736,19 +842,7 @@ struct LinkFixer {
     update_started: bool,
     update_error: Option<String>,
     update_dismissed: Option<String>,
-    _watcher: Task<()>,  
-}
-
-fn trunc(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_owned()
-    } else {
-        format!("{}…", s.chars().take(max).collect::<String>())
-    }
-}
-
-fn divider() -> gpui::Div {
-    div().w_full().h_px().bg(rgb(BORDER))
+    _watcher: Task<()>,
 }
 
 impl LinkFixer {
@@ -852,16 +946,7 @@ impl LinkFixer {
                             if let Some(converted) = state.on_clipboard(&text, view.active) {
                                 write_clipboard(&converted.text);
                                 state.last_sequence = clipboard_sequence();
-                                view.count_x += converted.x;
-                                view.count_instagram += converted.instagram;
-                                view.count_youtube += converted.youtube;
-                                view.count_bluesky += converted.bluesky;
-                                view.count_tiktok += converted.tiktok;
-                                view.count_facebook += converted.facebook;
-                            view.count_reddit += converted.reddit;
-                                view.last_network = converted.last_network;
-                                view.last_converted = Some(converted.text);
-                                view.last_original = Some(text);
+                                view.apply_converted(text, converted);
                                 cx.notify();
                             }
                         }
@@ -927,16 +1012,12 @@ impl LinkFixer {
             active: true,
             autostart_on,
             auto_error: None,
-            count_x: 0,
-            count_instagram: 0,
-            count_youtube: 0,
-            count_bluesky: 0,
-            count_tiktok: 0,
-            count_facebook: 0,
-            count_reddit: 0,
+            stats: load_stats(),
             last_network: None,
             last_original: None,
             last_converted: None,
+            convert_error: None,
+            copy_note: None,
             window_handle: None,
             close_guard_registered: false,
             update_available: None,
@@ -945,6 +1026,50 @@ impl LinkFixer {
             update_error: None,
             update_dismissed: None,
             _watcher: watcher,
+        }
+    }
+
+    fn apply_converted(&mut self, original: String, converted: Converted) {
+        self.stats.add(&converted);
+        save_stats(&self.stats);
+        self.last_network = converted.last_network;
+        self.last_converted = Some(converted.text);
+        self.last_original = Some(original);
+        self.convert_error = None;
+        self.copy_note = None;
+    }
+
+    fn convert_from_clipboard(&mut self) {
+        let Some(text) = read_clipboard() else {
+            self.convert_error = Some("El portapapeles está vacío.".into());
+            self.copy_note = None;
+            return;
+        };
+        let converted = convert_inner(&text);
+        if converted.text == text {
+            self.convert_error = Some(
+                "Solo se convierten posts y videos de X, Instagram, YouTube, Bluesky, TikTok, Facebook y Reddit."
+                    .into(),
+            );
+            self.copy_note = None;
+            return;
+        }
+        write_clipboard(&converted.text);
+        self.apply_converted(text, converted);
+    }
+
+    fn copy_again(&mut self) {
+        if let Some(fixed) = &self.last_converted {
+            write_clipboard(fixed);
+            self.copy_note = Some("Link copiado de nuevo.".into());
+        }
+    }
+
+    fn share_discord(&mut self) {
+        if let Some(fixed) = &self.last_converted {
+            write_clipboard(fixed);
+            open_discord();
+            self.copy_note = Some("Copiado. Pégalo en Discord.".into());
         }
     }
     fn restore_window(&self, cx: &mut Context<Self>) {
@@ -977,8 +1102,6 @@ impl LinkFixer {
 impl Render for LinkFixer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.close_guard_registered {
-            // Registered again here (besides at creation): during creation
-            // the window handle may not be valid yet for the async update.
             self.close_guard_registered = true;
             window.on_window_should_close(cx, |window, _cx| {
                 if FORCE_QUIT.load(Ordering::SeqCst) {
@@ -989,187 +1112,247 @@ impl Render for LinkFixer {
                 }
             });
         }
-        let (status_text, status_color, toggle_label) = if self.active {
-            ("Vigilando el portapapeles", ACCENT, "Pausar vigilancia")
+
+        let converted = self.last_converted.is_some() && self.convert_error.is_none();
+        let status = if !self.active {
+            ("En pausa", AMBER)
         } else {
-            ("En pausa", AMBER, "Reanudar vigilancia")
+            ("Vigilando", ACCENT)
         };
-        let stats = format!(
-            "X {} · IG {} · YT {} · BS {} · TT {} · FB {} · RD {}",
-            self.count_x,
-            self.count_instagram,
-            self.count_youtube,
-            self.count_bluesky,
-            self.count_tiktok,
-            self.count_facebook,
-            self.count_reddit
-        );
-        let last_heading = match self.last_network {
-            Some(network) => format!("Última conversión · {}", network.label()),
-            None => "Última conversión".to_owned(),
-        };
-        let last = match (&self.last_original, &self.last_converted) {
-            (Some(original), Some(converted)) => div()
+
+        let result = if let Some(err) = &self.convert_error {
+            div()
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(div().text_sm().text_color(rgb(MUTED)).child(trunc(original, 72)))
+                .child(div().text_sm().text_color(rgb(DANGER)).child(err.clone()))
+        } else if converted {
+            let fixed = trunc(self.last_converted.as_deref().unwrap_or(""), 52);
+            let platform = self
+                .last_network
+                .map(|n| n.label())
+                .unwrap_or("");
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
                 .child(
                     div()
                         .text_sm()
                         .font_family("Consolas")
+                        .text_color(rgb(INK))
+                        .child(fixed),
+                )
+                .child(
+                    div()
+                        .text_xs()
                         .text_color(rgb(ACCENT))
-                        .child(trunc(converted, 72)),
-                ),
-            _ => div().text_sm().text_color(rgb(MUTED)).child(
-                "Todavía no hay ninguna. Copia un enlace de X o de Instagram y aparecerá aquí ya convertido.",
-            ),
+                        .child(platform),
+                )
+                .when_some(self.copy_note.clone(), |this, note| {
+                    this.child(div().text_xs().text_color(rgb(MUTED)).child(note))
+                })
+        } else {
+            div()
+                .text_sm()
+                .text_color(rgb(MUTED))
+                .child("Copia un post o un video")
         };
-        let auto_error = self
-            .auto_error
-            .as_ref()
-            .map(|e| div().text_xs().text_color(rgb(AMBER)).child(e.clone()));
+
         let banner = self.update_available.as_ref().map(|info| {
             let tag = info.tag.clone();
             let downloading = self.update_downloading;
-            let error = self.update_error.clone();
             div()
                 .w_full()
                 .px_3()
                 .py_2()
                 .rounded_lg()
-                .bg(rgb(SURFACE_HOVER))
+                .bg(rgb(SURFACE))
                 .border_1()
                 .border_color(rgb(ACCENT))
                 .flex()
-                .flex_col()
-                .gap_1()
+                .items_center()
+                .justify_between()
+                .child(div().text_xs().child(format!("Nueva versión {tag}")))
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .w_full()
+                        .gap_2()
                         .child(
                             div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(format!("Nueva versión {tag} disponible")),
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgb(ACCENT))
+                                .text_color(rgb(ACCENT_INK))
+                                .text_xs()
+                                .cursor_pointer()
+                                .when(!downloading, |this| {
+                                    this.on_mouse_up(
+                                        gpui::MouseButton::Left,
+                                        cx.listener(|this, _e, _w, cx| {
+                                            this.update_downloading = true;
+                                            this.update_error = None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                })
+                                .child(if downloading { "…" } else { "Actualizar" }),
                         )
                         .child(
                             div()
-                                .flex()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_md()
-                                        .bg(rgb(ACCENT))
-                                        .text_color(rgb(ACCENT_DARK_TEXT))
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .cursor_pointer()
-                                        .when(!downloading, |this| {
-                                            this.on_mouse_up(
-                                                gpui::MouseButton::Left,
-                                                cx.listener(|this, _e, _w, cx| {
-                                                    this.update_downloading = true;
-                                                    this.update_error = None;
-                                                    cx.notify();
-                                                }),
-                                            )
-                                        })
-                                        .child(if downloading {
-                                            "Descargando…"
-                                        } else {
-                                            "Actualizar ahora"
-                                        }),
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .cursor_pointer()
+                                .on_mouse_up(
+                                    gpui::MouseButton::Left,
+                                    cx.listener({
+                                        let tag = tag.clone();
+                                        move |this, _e, _w, cx| {
+                                            this.update_dismissed = Some(tag.clone());
+                                            this.update_available = None;
+                                            cx.notify();
+                                        }
+                                    }),
                                 )
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(rgb(BORDER))
-                                        .text_xs()
-                                        .cursor_pointer()
-                                        .on_mouse_up(
-                                            gpui::MouseButton::Left,
-                                            cx.listener({
-                                                let tag = tag.clone();
-                                                move |this, _e, _w, cx| {
-                                                    this.update_dismissed = Some(tag.clone());
-                                                    this.update_available = None;
-                                                    cx.notify();
-                                                }
-                                            }),
-                                        )
-                                        .child("Más tarde"),
-                                ),
+                                .child("Luego"),
                         ),
                 )
-                .when_some(error, |this, e| {
-                    this.child(div().text_xs().text_color(rgb(AMBER)).child(e))
-                })
         });
+
+        let auto_error = self
+            .auto_error
+            .as_ref()
+            .map(|e| div().text_xs().text_color(rgb(AMBER)).child(e.clone()));
 
         div()
             .size_full()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_5()
             .bg(rgb(BG))
             .text_color(rgb(INK))
+            .child(titlebar())
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(img("icon.png").w_10().h_10().flex_none())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0()
-                            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("LinkFixer"))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(MUTED))
-                                    .child("Enlaces de X e Instagram con embebido en Discord."),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .px_4()
-                    .py_3()
-                    .rounded_xl()
-                    .bg(rgb(SURFACE))
-                    .border_1()
-                    .border_color(rgb(BORDER))
+                    .flex_1()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_3()
+                    .px_4()
+                    .pt_3()
+                    .pb_4()
                     .when_some(banner, |this, b| this.child(b))
                     .child(
                         div()
                             .flex()
                             .items_center()
+                            .justify_between()
+                            .w_full()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w_2()
+                                            .h_2()
+                                            .rounded_full()
+                                            .bg(rgb(status.1))
+                                            .flex_none(),
+                                    )
+                                    .child(div().text_sm().child(status.0)),
+                            )
+                            .child(
+                                text_btn(if self.active { "Pausar" } else { "Reanudar" }).on_mouse_up(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(|this, _e, _w, cx| {
+                                        this.active = !this.active;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_h(px(64.))
+                            .px_3()
+                            .py_3()
+                            .rounded_lg()
+                            .bg(rgb(SURFACE))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .child(result),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                action_btn("Del portapapeles", false).flex_1().on_mouse_up(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(|this, _e, _w, cx| {
+                                        this.convert_from_clipboard();
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .when(converted, |this| {
+                                this.child(
+                                    action_btn("Copiar", false).on_mouse_up(
+                                        gpui::MouseButton::Left,
+                                        cx.listener(|this, _e, _w, cx| {
+                                            this.copy_again();
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    action_btn("Discord", true).on_mouse_up(
+                                        gpui::MouseButton::Left,
+                                        cx.listener(|this, _e, _w, cx| {
+                                            this.share_discord();
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .px_3()
+                            .py_3()
+                            .rounded_lg()
+                            .bg(rgb(SURFACE))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .flex()
+                            .flex_col()
                             .gap_2()
                             .child(
                                 div()
-                                    .w_2()
-                                    .h_2()
-                                    .rounded_full()
-                                    .bg(rgb(status_color))
-                                    .flex_none(),
+                                    .flex()
+                                    .items_end()
+                                    .justify_between()
+                                    .w_full()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(MUTED))
+                                            .child("Links arreglados"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family("Consolas")
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(self.stats.total.to_string()),
+                                    ),
                             )
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(status_text)),
+                            .child(stat_grid(&self.stats)),
                     )
                     .child(
                         div()
@@ -1177,148 +1360,181 @@ impl Render for LinkFixer {
                             .items_center()
                             .justify_between()
                             .w_full()
-                            .child(div().text_sm().text_color(rgb(MUTED)).child("Sesión"))
-                            .child(div().text_xs().font_family("Consolas").child(stats)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .py_3()
-                                    .rounded_lg()
-                                    .bg(rgb(ACCENT))
-                                    .text_color(rgb(ACCENT_DARK_TEXT))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(0x46e2a4)))
-                                    .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _e, _w, cx| {
-                                        this.active = !this.active;
-                                        cx.notify();
-                                    }))
-                                    .child(toggle_label),
+                            .cursor_pointer()
+                            .on_mouse_up(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, _e, _w, cx| {
+                                    this.toggle_autostart();
+                                    cx.notify();
+                                }),
                             )
+                            .child(div().text_sm().child("Iniciar con Windows"))
+                            .child(toggle_switch(self.autostart_on)),
+                    )
+                    .when_some(auto_error, |this, e| this.child(e))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .w_full()
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .px_4()
-                                    .py_3()
-                                    .rounded_lg()
-                                    .bg(rgb(SURFACE))
-                                    .border_1()
-                                    .border_color(rgb(BORDER))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(SURFACE_HOVER)))
-                                    .on_mouse_up(gpui::MouseButton::Left, cx.listener(|_this, _e, _w, cx| {
-                                        FORCE_QUIT.store(true, Ordering::SeqCst);
-                                        cx.quit();
-                                    }))
-                                    .child("Salir"),
-                            ),
-                    )
-                    .child(divider())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(div().text_xs().text_color(rgb(FAINT)).child("Conversiones al copiar"))
-                            .child(mapping_row("x.com · twitter.com", "vxtwitter.com"))
-                            .child(mapping_row("instagram.com", "kkinstagram.com"))
-                            .child(mapping_row("youtube.com/shorts/…", "iv.igerman.cc/latest…"))
-                            .child(mapping_row("bsky.app/profile/…", "fxbsky.app/…"))
-                            .child(mapping_row("tiktok.com/@user/video/…", "tiktokfix.com/…"))
-                            .child(mapping_row("facebook.com/reel/…", "embeds.now/…"))
-                            .child(mapping_row("reddit.com/r/…", "vxreddit.com/r/…")),
-                    )
-                    .child(divider())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(div().text_xs().text_color(rgb(FAINT)).child(last_heading))
-                            .child(last),
-                    )
-                    .child(divider())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(div().text_xs().text_color(rgb(FAINT)).child("Arranque"))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .w_full()
-                                    .py_1()
-                                    .cursor_pointer()
-                                    .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _e, _w, cx| {
-                                        this.toggle_autostart();
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .child(div().child("Iniciar con Windows"))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgb(MUTED))
-                                                    .child("Abre en la bandeja al iniciar sesión, sin ocupar la barra de tareas."),
-                                            ),
-                                    )
-                                    .child(toggle_switch(self.autostart_on)),
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("Cerrar deja la app en la bandeja"),
                             )
-                            .when_some(auto_error, |this, e| this.child(e)),
+                            .child(text_btn("Salir").on_mouse_up(
+                                gpui::MouseButton::Left,
+                                cx.listener(|_this, _e, _w, cx| {
+                                    FORCE_QUIT.store(true, Ordering::SeqCst);
+                                    cx.quit();
+                                }),
+                            )),
                     ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(FAINT))
-                    .child("Al cerrar la ventana, LinkFixer se queda en la bandeja junto al reloj. Haz clic en su icono para volver a abrirla; para salir del todo, menú de la bandeja → Salir."),
             )
     }
 }
-fn mapping_row(from: &'static str, to: &'static str) -> gpui::Div {
+
+fn titlebar() -> gpui::Div {
     div()
+        .w_full()
+        .h(px(40.))
+        .px_3()
         .flex()
         .items_center()
-        .justify_between()
-        .w_full()
+        .bg(rgb(SURFACE))
+        .border_b_1()
+        .border_color(rgb(BORDER))
         .child(
             div()
-                .text_sm()
-                .font_family("Consolas")
-                .text_color(rgb(MUTED))
-                .child(from),
-        )
-        .child(
-            div()
+                .id("title-drag")
+                .flex_1()
+                .h_full()
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(div().text_color(rgb(FAINT)).child("→"))
+                .window_control_area(WindowControlArea::Drag)
+                .child(img("mark.png").w_5().h_5().flex_none())
                 .child(
                     div()
                         .text_sm()
-                        .font_family("Consolas")
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(ACCENT))
-                        .child(to),
+                        .child("LinkFixer"),
                 ),
         )
+        .child(
+            div()
+                .id("title-min")
+                .w(px(40.))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(SURFACE_HOVER)))
+                .window_control_area(WindowControlArea::Min)
+                .on_mouse_up(
+                    gpui::MouseButton::Left,
+                    |_e, window, _cx| window.minimize_window(),
+                )
+                .child(div().text_sm().text_color(rgb(MUTED)).child("–")),
+        )
+        .child(
+            div()
+                .id("title-close")
+                .w(px(40.))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(0x3a1d22)))
+                .window_control_area(WindowControlArea::Close)
+                .on_mouse_up(
+                    gpui::MouseButton::Left,
+                    |_e, window, _cx| hide_to_tray(window),
+                )
+                .child(div().text_sm().text_color(rgb(MUTED)).child("×")),
+        )
+}
+
+fn action_btn(label: &'static str, primary: bool) -> gpui::Div {
+    div()
+        .h(px(36.))
+        .px_3()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_lg()
+        .text_sm()
+        .cursor_pointer()
+        .when(primary, |this| {
+            this.bg(rgb(ACCENT))
+                .text_color(rgb(ACCENT_INK))
+                .font_weight(FontWeight::SEMIBOLD)
+                .hover(|s| s.bg(rgb(ACCENT_PRESS)))
+        })
+        .when(!primary, |this| {
+            this.bg(rgb(SURFACE))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .hover(|s| s.bg(rgb(SURFACE_HOVER)))
+        })
+        .child(label)
+}
+
+fn text_btn(label: &'static str) -> gpui::Div {
+    div()
+        .text_sm()
+        .text_color(rgb(ACCENT))
+        .cursor_pointer()
+        .child(label)
+}
+
+fn stat_grid(stats: &Stats) -> gpui::Div {
+    let mut grid = div().flex().flex_col().gap_1();
+    for pair in Network::ALL.chunks(2) {
+        let mut row = div().flex().gap_3().w_full();
+        for network in pair {
+            row = row.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(network.label()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family("Consolas")
+                            .text_color(rgb(if stats.count(*network) > 0 {
+                                ACCENT
+                            } else {
+                                MUTED
+                            }))
+                            .child(stats.count(*network).to_string()),
+                    ),
+            );
+        }
+        if pair.len() == 1 {
+            row = row.child(div().flex_1());
+        }
+        grid = grid.child(row);
+    }
+    grid
+}
+
+fn trunc(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_owned()
+    } else {
+        format!("{}…", s.chars().take(max.saturating_sub(1)).collect::<String>())
+    }
 }
 
 fn toggle_switch(on: bool) -> gpui::Div {
@@ -1340,7 +1556,7 @@ fn toggle_switch(on: bool) -> gpui::Div {
                 .w_4()
                 .h_4()
                 .rounded_full()
-                .bg(rgb(if on { ACCENT_DARK_TEXT } else { MUTED })),
+                .bg(rgb(if on { ACCENT_INK } else { MUTED })),
         )
 }
 
@@ -1350,16 +1566,18 @@ fn main() {
         .with_assets(Assets)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
-            let bounds = Bounds::centered(None, size(px(460.), px(700.)), cx);
+            let bounds = Bounds::centered(None, size(px(400.), px(468.)), cx);
             cx.open_window(
                 WindowOptions {
                     titlebar: Some(TitlebarOptions {
                         title: Some("LinkFixer".into()),
+                        appears_transparent: true,
                         ..Default::default()
                     }),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     show: !background,
                     is_resizable: false,
+                    is_minimizable: true,
                     ..Default::default()
                 },
                 move |window, cx| {
@@ -1592,7 +1810,7 @@ mod tests {
     fn parses_release_and_versions() {
         assert!(version_tuple("v1.10.0") > version_tuple("1.9.9"));
         assert_eq!(version_tuple("v1.2.3-beta"), (1, 2, 3));
-        assert!(version_tuple("v1.2.0") > current_version());
+        assert!(version_tuple("v9.0.0") > current_version());
         let info = parse_release(
             r#"{"tag_name":"v1.2.0","assets":[{"name":"otro.zip","browser_download_url":"https://example.com/x.zip"},{"name":"LinkFixer-Setup.exe","browser_download_url":"https://example.com/LinkFixer-Setup.exe","size":123,"digest":"sha256:ab12"}]}"#,
         )
@@ -1635,5 +1853,20 @@ mod tests {
         assert!(autostart::enabled());
         autostart::set(false).unwrap();
         assert!(!autostart::enabled());
+    }
+
+    #[test]
+    fn stats_count_converted_links_only() {
+        let mut stats = Stats::default();
+        stats.add(&convert_inner(
+            "x.com/a/status/1 e instagram.com/reel/X/ y youtube.com/shorts/A1",
+        ));
+        assert_eq!(stats.total, 3);
+        assert_eq!((stats.x, stats.instagram, stats.youtube), (1, 1, 1));
+        let parsed = parse_stats(
+            r#"{"total":3,"x":1,"instagram":1,"youtube":1,"bluesky":0,"tiktok":0,"facebook":0,"reddit":0}"#,
+        );
+        assert_eq!(parsed, stats);
+        assert_eq!(parse_stats("no-json"), Stats::default());
     }
 }
