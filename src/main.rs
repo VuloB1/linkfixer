@@ -16,6 +16,7 @@ use gpui::{
     IntoElement,
     ParentElement, QuitMode, Render, SharedString, Styled, Task, TaskExt, TitlebarOptions,
     Window, WindowBounds, WindowControlArea, WindowOptions, div, img, prelude::*, px, rgb, size,
+    svg,
 };
 use gpui_platform::application;
 
@@ -825,6 +826,16 @@ const ACCENT_INK: u32 = 0x05201e;
 const DANGER: u32 = 0xff7a7a;
 const AMBER: u32 = 0xf2c14e;
 
+const ICON_MIN: &[u8] = include_bytes!("../assets/icons/minus.svg");
+const ICON_CLOSE: &[u8] = include_bytes!("../assets/icons/x.svg");
+const ICON_PAUSE: &[u8] = include_bytes!("../assets/icons/pause.svg");
+const ICON_PLAY: &[u8] = include_bytes!("../assets/icons/play.svg");
+const ICON_CLIPBOARD: &[u8] = include_bytes!("../assets/icons/clipboard.svg");
+const ICON_COPY: &[u8] = include_bytes!("../assets/icons/copy.svg");
+const ICON_SHARE: &[u8] = include_bytes!("../assets/icons/share-2.svg");
+const ICON_LINK: &[u8] = include_bytes!("../assets/icons/link.svg");
+const ICON_POWER: &[u8] = include_bytes!("../assets/icons/power.svg");
+
 struct LinkFixer {
     active: bool,
     autostart_on: bool,
@@ -1123,19 +1134,17 @@ impl Render for LinkFixer {
         let result = if let Some(err) = &self.convert_error {
             div()
                 .flex()
-                .flex_col()
-                .gap_1()
+                .items_start()
+                .gap_2()
+                .child(icon(ICON_LINK, DANGER))
                 .child(div().text_sm().text_color(rgb(DANGER)).child(err.clone()))
         } else if converted {
-            let fixed = trunc(self.last_converted.as_deref().unwrap_or(""), 52);
-            let platform = self
-                .last_network
-                .map(|n| n.label())
-                .unwrap_or("");
+            let fixed = trunc(self.last_converted.as_deref().unwrap_or(""), 48);
+            let platform = self.last_network.map(|n| n.label()).unwrap_or("");
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap_2()
                 .child(
                     div()
                         .text_sm()
@@ -1145,18 +1154,42 @@ impl Render for LinkFixer {
                 )
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(rgb(ACCENT))
-                        .child(platform),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgb(SURFACE_HOVER))
+                                .text_xs()
+                                .text_color(rgb(ACCENT))
+                                .child(platform),
+                        )
+                        .when_some(self.copy_note.clone(), |this, note| {
+                            this.child(div().text_xs().text_color(rgb(MUTED)).child(note))
+                        }),
                 )
-                .when_some(self.copy_note.clone(), |this, note| {
-                    this.child(div().text_xs().text_color(rgb(MUTED)).child(note))
-                })
         } else {
             div()
-                .text_sm()
-                .text_color(rgb(MUTED))
-                .child("Copia un post o un video")
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(icon(ICON_LINK, MUTED))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_sm().text_color(rgb(INK)).child("Copia un post o un video"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child("El enlace arreglado aparece aquí"),
+                        ),
+                )
         };
 
         let banner = self.update_available.as_ref().map(|info| {
@@ -1266,7 +1299,11 @@ impl Render for LinkFixer {
                                     .child(div().text_sm().child(status.0)),
                             )
                             .child(
-                                text_btn(if self.active { "Pausar" } else { "Reanudar" }).on_mouse_up(
+                                ghost_btn(
+                                    if self.active { ICON_PAUSE } else { ICON_PLAY },
+                                    if self.active { "Pausar" } else { "Reanudar" },
+                                )
+                                .on_mouse_up(
                                     gpui::MouseButton::Left,
                                     cx.listener(|this, _e, _w, cx| {
                                         this.active = !this.active;
@@ -1278,7 +1315,7 @@ impl Render for LinkFixer {
                     .child(
                         div()
                             .w_full()
-                            .min_h(px(64.))
+                            .min_h(px(72.))
                             .px_3()
                             .py_3()
                             .rounded_lg()
@@ -1292,7 +1329,9 @@ impl Render for LinkFixer {
                             .flex()
                             .gap_2()
                             .child(
-                                action_btn("Del portapapeles", false).flex_1().on_mouse_up(
+                                action_btn(ICON_CLIPBOARD, "Del portapapeles", false)
+                                    .flex_1()
+                                    .on_mouse_up(
                                     gpui::MouseButton::Left,
                                     cx.listener(|this, _e, _w, cx| {
                                         this.convert_from_clipboard();
@@ -1302,7 +1341,7 @@ impl Render for LinkFixer {
                             )
                             .when(converted, |this| {
                                 this.child(
-                                    action_btn("Copiar", false).on_mouse_up(
+                                    action_btn(ICON_COPY, "Copiar", false).on_mouse_up(
                                         gpui::MouseButton::Left,
                                         cx.listener(|this, _e, _w, cx| {
                                             this.copy_again();
@@ -1311,7 +1350,7 @@ impl Render for LinkFixer {
                                     ),
                                 )
                                 .child(
-                                    action_btn("Discord", true).on_mouse_up(
+                                    action_btn(ICON_SHARE, "Discord", true).on_mouse_up(
                                         gpui::MouseButton::Left,
                                         cx.listener(|this, _e, _w, cx| {
                                             this.share_discord();
@@ -1360,7 +1399,11 @@ impl Render for LinkFixer {
                             .items_center()
                             .justify_between()
                             .w_full()
+                            .h(px(32.))
+                            .px_2()
+                            .rounded_lg()
                             .cursor_pointer()
+                            .hover(|s| s.bg(rgb(SURFACE_HOVER)))
                             .on_mouse_up(
                                 gpui::MouseButton::Left,
                                 cx.listener(|this, _e, _w, cx| {
@@ -1383,13 +1426,15 @@ impl Render for LinkFixer {
                                     .text_color(rgb(MUTED))
                                     .child("Cerrar deja la app en la bandeja"),
                             )
-                            .child(text_btn("Salir").on_mouse_up(
-                                gpui::MouseButton::Left,
-                                cx.listener(|_this, _e, _w, cx| {
-                                    FORCE_QUIT.store(true, Ordering::SeqCst);
-                                    cx.quit();
-                                }),
-                            )),
+                            .child(
+                                ghost_btn(ICON_POWER, "Salir").on_mouse_up(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(|_this, _e, _w, cx| {
+                                        FORCE_QUIT.store(true, Ordering::SeqCst);
+                                        cx.quit();
+                                    }),
+                                ),
+                            ),
                     ),
             )
     }
@@ -1437,7 +1482,7 @@ fn titlebar() -> gpui::Div {
                     gpui::MouseButton::Left,
                     |_e, window, _cx| window.minimize_window(),
                 )
-                .child(div().text_sm().text_color(rgb(MUTED)).child("–")),
+                .child(icon(ICON_MIN, MUTED)),
         )
         .child(
             div()
@@ -1454,17 +1499,28 @@ fn titlebar() -> gpui::Div {
                     gpui::MouseButton::Left,
                     |_e, window, _cx| hide_to_tray(window),
                 )
-                .child(div().text_sm().text_color(rgb(MUTED)).child("×")),
+                .child(icon(ICON_CLOSE, MUTED)),
         )
 }
 
-fn action_btn(label: &'static str, primary: bool) -> gpui::Div {
+fn icon(data: &'static [u8], color: u32) -> impl IntoElement {
+    svg()
+        .data(data)
+        .w(px(16.))
+        .h(px(16.))
+        .flex_none()
+        .text_color(rgb(color))
+}
+
+fn action_btn(icon_data: &'static [u8], label: &'static str, primary: bool) -> gpui::Div {
+    let ink = if primary { ACCENT_INK } else { INK };
     div()
         .h(px(36.))
         .px_3()
         .flex()
         .items_center()
         .justify_center()
+        .gap_2()
         .rounded_lg()
         .text_sm()
         .cursor_pointer()
@@ -1480,14 +1536,23 @@ fn action_btn(label: &'static str, primary: bool) -> gpui::Div {
                 .border_color(rgb(BORDER))
                 .hover(|s| s.bg(rgb(SURFACE_HOVER)))
         })
+        .child(icon(icon_data, ink))
         .child(label)
 }
 
-fn text_btn(label: &'static str) -> gpui::Div {
+fn ghost_btn(icon_data: &'static [u8], label: &'static str) -> gpui::Div {
     div()
+        .h(px(32.))
+        .px_2()
+        .flex()
+        .items_center()
+        .gap_2()
+        .rounded_lg()
         .text_sm()
-        .text_color(rgb(ACCENT))
+        .text_color(rgb(INK))
         .cursor_pointer()
+        .hover(|s| s.bg(rgb(SURFACE_HOVER)))
+        .child(icon(icon_data, MUTED))
         .child(label)
 }
 

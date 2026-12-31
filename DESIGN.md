@@ -33,12 +33,15 @@
 - **Primary Layout Motif**: custom titlebar, one result well, compact counts
 - **Corner Radius Scale**: 8px controls, 8px wells
 - **Blur Budget**: none
+- **Icons**: Lucide stroke set, 16px, one weight, `currentColor` via text role. Used on window controls and labeled actions only.
 
 ## 5. Motion & Affordances
 - **Curve & Timing**: solid hover fill, no looping animation
 - **Interactive States**: accent press on primary, surface2 hover on secondary/ghost
+- **Controls**: icon + label buttons; pause, resume and quit are ghost buttons with a 32px hit row
 
 ## 6. Anti-Patterns Specific to This Brand
 - Do not keep the old green VK tile; the mark is the cyan X
 - Do not store converted links, only per-network counts
 - Do not drop YouTube on Windows just because Android omitted it
+- Do not put an icon on every network count or section label

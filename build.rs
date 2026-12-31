@@ -6,8 +6,8 @@ fn main() {
         res.set("ProductName", "LinkFixer");
         res.set("FileDescription", "LinkFixer");
         res.set("CompanyName", "LinkFixer");
-        res.set("FileVersion", "1.3.1.0");
-        res.set("ProductVersion", "1.3.1.0");
+        res.set("FileVersion", "1.3.2.0");
+        res.set("ProductVersion", "1.3.2.0");
         res.compile().expect("winresource");
     }
     println!("cargo:rerun-if-changed=assets/app.ico");
